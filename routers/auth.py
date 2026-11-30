@@ -14,6 +14,7 @@ from core.oauth import oauth
 from core.security import ACCESS_TOKEN_COOKIE, decode_access_token, get_current_user
 from models.users import User
 from schemas.sessions import SessionOut
+from schemas.users import UserOut
 from services.auth.auth_service import (
     GOOGLE_LOGIN_NEEDS_REFRESH_TOKEN,
     AccountExistsOtherProvider,
@@ -224,9 +225,9 @@ async def logout(request: Request, db: AsyncSession = Depends(get_db)):
     return response
 
 
-@router.get("/me")
+@router.get("/me", response_model=UserOut)
 async def me(current_user: User = Depends(get_current_user)):
-    return current_user
+    return UserOut.from_user(current_user)
 
 
 @router.get("/sessions", response_model=list[SessionOut])

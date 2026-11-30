@@ -174,3 +174,45 @@ async def test_logout_ends_the_session(db, http):
     fresh.cookies.set(ACCESS_TOKEN_COOKIE, token)
     assert fresh.get("/api/auth/me").status_code == 401
     assert TestClient(app).post("/api/auth/logout").status_code == 204
+
+
+# --- token algorithm is pinned (L1) -------------------------------------------------
+
+import base64  # noqa: E402
+import json  # noqa: E402
+
+from authlib.jose import JsonWebToken  # noqa: E402
+
+from core.config import settings  # noqa: E402
+
+
+def _b64(data: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps(data).encode()).rstrip(b"=").decode()
+
+
+def _claims(user_id=1, sid="s-1"):
+    return {"user_id": user_id, "sid": sid, "exp": int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp())}
+
+
+def test_a_token_signed_with_another_hmac_algorithm_is_rejected():
+    token = JsonWebToken(["HS512"]).encode({"alg": "HS512"}, _claims(), settings.jwt_secret)
+    assert decode_access_token(token.decode()) is None
+
+
+def test_an_unsigned_token_is_rejected():
+    token = f"{_b64({'alg': 'none', 'typ': 'JWT'})}.{_b64(_claims())}."
+    assert decode_access_token(token) is None
+
+
+def test_an_hs256_token_still_decodes():
+    claims = decode_access_token(create_access_token(7, "s-7"))
+    assert (claims["user_id"], claims["sid"]) == (7, "s-7")
+
+
+async def test_an_hs512_token_cannot_sign_in(db):
+    user = await new_user(db)
+    sid = decode_access_token(await start_session(db, user.id, None))["sid"]
+    forged = JsonWebToken(["HS512"]).encode({"alg": "HS512"}, _claims(user.id, sid), settings.jwt_secret).decode()
+    with pytest.raises(HTTPException) as info:
+        await get_current_user(request_with(forged), db)
+    assert info.value.status_code == 401

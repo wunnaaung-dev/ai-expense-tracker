@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
-from authlib.jose import JoseError, jwt
+from authlib.jose import JoseError, JsonWebToken
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +15,9 @@ ACCESS_TOKEN_TTL = timedelta(days=7)
 ACCESS_TOKEN_MAX_AGE = int(ACCESS_TOKEN_TTL.total_seconds())
 # last_seen_at is written at most this often, not on every request.
 SESSION_TOUCH_INTERVAL = timedelta(minutes=5)
+# Only HS256 is accepted: a token naming another algorithm in its header (HS512,
+# "none", RS256 with the secret as a "public key") is rejected, not honoured.
+_jwt = JsonWebToken(["HS256"])
 
 
 def create_access_token(user_id: int, session_id: str) -> str:
@@ -23,7 +26,7 @@ def create_access_token(user_id: int, session_id: str) -> str:
         "sid": session_id,
         "exp": datetime.now(timezone.utc) + ACCESS_TOKEN_TTL,
     }
-    token = jwt.encode({"alg": "HS256"}, payload, settings.jwt_secret)
+    token = _jwt.encode({"alg": "HS256"}, payload, settings.jwt_secret)
     if isinstance(token, bytes):
         return token.decode("utf-8")
     return token
@@ -32,7 +35,7 @@ def create_access_token(user_id: int, session_id: str) -> str:
 def decode_access_token(token: str) -> dict | None:
     """The token's claims, or None when it is invalid or expired."""
     try:
-        claims = jwt.decode(token, settings.jwt_secret)
+        claims = _jwt.decode(token, settings.jwt_secret)
         claims.validate()
     except JoseError:
         return None

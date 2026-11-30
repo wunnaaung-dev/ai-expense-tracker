@@ -292,3 +292,20 @@ async def test_switch_route(db, http):
 
     assert http.put("/api/v1/storage/default", json={"provider": "dropbox"}).status_code == 422
     assert http.get("/api/auth/me").json()["default_storage_provider"] == "google_sheets"
+
+
+async def test_me_exposes_linked_providers_but_not_their_identities(db, http):
+    user = await notion_user(db)
+    await sign_in(db, http, user)
+
+    body = http.get("/api/auth/me").json()
+    assert set(body) == {
+        "id", "email", "name", "avatar_url", "default_storage_provider", "default_currency",
+        "default_payment_channel", "week_start", "created_at", "google_connected", "notion_connected",
+    }
+    assert (body["google_connected"], body["notion_connected"]) == (False, True)
+
+    await AuthService(db, provisioning_for(db, FakeGoogle())).connect_google(user, google_token())
+    body = http.get("/api/auth/me").json()
+    assert (body["google_connected"], body["notion_connected"]) == (True, True)
+    assert "google_sub" not in body and "notion_user_id" not in body

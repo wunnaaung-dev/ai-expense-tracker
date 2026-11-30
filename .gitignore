@@ -11,3 +11,6 @@ wheels/
 .env
 
 docs/
+
+# Leftover local SQLite (the app uses Postgres); holds slip hashes
+data/app.db
