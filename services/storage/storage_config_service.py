@@ -14,8 +14,9 @@ from services.notion.notion_storage_service import (
     create_expense_database,
     find_parent_page_id,
     is_invalid_token_error,
+    is_not_found_error,
 )
-from services.storage.errors import StorageNotReadyError
+from services.storage.errors import StorageNotReadyError, StoragePermissionError
 from services.storage.user_storage import NOTION_PROVIDER, get_notion_config, get_storage_config
 
 
@@ -112,11 +113,14 @@ class StorageConfigService:
                 service = NotionStorageService(token=token, database_id=config.target_id)
                 await service.verify_access()
                 return service.database_id
+            except StoragePermissionError as exc:
+                raise InvalidNotionTokenError("Invalid Notion token") from exc
             except APIResponseError as exc:
-                if is_invalid_token_error(exc):
-                    raise InvalidNotionTokenError("Invalid Notion token") from exc
-            except Exception:
-                pass
+                # Only a database that is really gone is replaced. Anything else (an
+                # outage, a 429) propagates as its typed error: creating a new database
+                # on a blip would repoint target_id and hide the user's history.
+                if not is_not_found_error(exc):
+                    raise
 
         return await self._create_and_verify_database(token)
 
@@ -130,6 +134,8 @@ class StorageConfigService:
             return service.database_id
         except NoSharedNotionPageError:
             raise
+        except StoragePermissionError as exc:  # verify_access types a revoked token
+            raise InvalidNotionTokenError("Invalid Notion token") from exc
         except APIResponseError as exc:
             if is_invalid_token_error(exc):
                 raise InvalidNotionTokenError("Invalid Notion token") from exc
