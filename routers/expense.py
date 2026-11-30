@@ -1,12 +1,13 @@
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from core.dependencies import get_storage_service, get_storage_tag
+from core.dependencies import get_entry_service, get_storage_service, get_storage_tag
 from core.security import get_current_user
 from models.users import User
-from schemas.expense import Currency, EntryFilter, EntryPage, EntryType
+from schemas.expense import Currency, EntryFilter, EntryPage, EntrySaveResponse, EntryType, EntryUpdate
+from services.entries.entry_service import EntryService
 from services.storage import record_cache
 from services.storage.abstract_storage_strategy import StorageStrategy
 from services.storage.filters import matches
@@ -49,15 +50,23 @@ async def _list(
     tag: StorageTag,
     entry_type: EntryType,
 ) -> EntryPage:
-    # One unfiltered read per user (shared with Insights and Dashboard), kept briefly;
-    # every page and filter change is applied to it here instead of re-reading storage.
     records, _ = await record_cache.get_records(
         storage, current_user.id, tag, params.refresh
     )
     filters = params.filters.model_copy(update={"entry_type": entry_type})
     # Both the comprehension and paginate allocate, so the cached list is never mutated.
     filtered = [record for record in records if matches(record, filters)]
-    return paginate(filtered, params.page, params.page_size)
+    window = paginate(filtered, params.page, params.page_size)
+    # The router owns the API DTO: paginate itself knows nothing about EntryPage.
+    return EntryPage(
+        content=window.content,
+        page=window.page,
+        page_size=window.page_size,
+        total_elements=window.total_elements,
+        total_pages=window.total_pages,
+        first=window.first,
+        last=window.last,
+    )
 
 
 @router.get("/expense", response_model=EntryPage)
@@ -69,11 +78,23 @@ async def get_all_expenses(
 ):
     return await _list(params, storage, current_user, tag, "expense")
 
-@router.get("/income", response_model=EntryPage)
-async def get_all_income(
-    params: _ListParams = Depends(),
+
+@router.patch("/expense/{record_id}", response_model=EntrySaveResponse)
+async def update_expense(
+    record_id: str,
+    patch: EntryUpdate,
+    service: EntryService = Depends(get_entry_service),
     storage: StorageStrategy = Depends(get_storage_service),
-    current_user: User = Depends(get_current_user),
-    tag: StorageTag = Depends(get_storage_tag),
 ):
-    return await _list(params, storage, current_user, tag, "income")
+    """Change only the fields sent; returns the entry as it now stands."""
+    return await service.update(record_id, patch, storage, "expense")
+
+
+@router.delete("/expense/{record_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_expense(
+    record_id: str,
+    service: EntryService = Depends(get_entry_service),
+    storage: StorageStrategy = Depends(get_storage_service),
+):
+    """Remove the expense from the user's Google Sheet or Notion database."""
+    await service.delete(record_id, storage, "expense")

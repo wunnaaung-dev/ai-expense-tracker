@@ -1,16 +1,21 @@
 import asyncio
+import logging
 import weakref
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Dict, List, NamedTuple, Tuple
 
 from cachetools import TTLCache
 
 from schemas.expense import EntryFilter, ExpenseData
+from services.insights.summary import SummaryTotals
 from services.storage.abstract_storage_strategy import StorageStrategy
 
 # Ephemeral only (PRD: no long-term storage of financial data). Keyed by user id; the value
 # carries the (provider, target_id) it was read from, so switching storage is a miss.
 _records: TTLCache = TTLCache(maxsize=1024, ttl=300)
+# The summary endpoint's own cache, keyed by (user, tag, range): the donut only
+# needs "recently right", and two ranges must never serve each other's numbers.
+_summaries: TTLCache = TTLCache(maxsize=1024, ttl=60)
 # One fetch at a time per user; weakly held so idle users' locks are collected.
 _locks: "weakref.WeakValueDictionary[int, asyncio.Lock]" = weakref.WeakValueDictionary()
 # Bumped by invalidate(): a fetch that started before it must not write its result back.
@@ -18,11 +23,18 @@ _generations: Dict[int, int] = {}
 
 StorageTag = Tuple[str, str]
 
+logger = logging.getLogger(__name__)
+
 
 class _Entry(NamedTuple):
     tag: StorageTag
     fetched_at: datetime
     records: List[ExpenseData]
+
+
+class _SummaryEntry(NamedTuple):
+    generated_at: datetime
+    totals: SummaryTotals
 
 
 async def get_records(
@@ -35,6 +47,7 @@ async def get_records(
     if not refresh:
         cached = _records.get(user_id)
         if cached is not None and cached.tag == tag:
+            logger.info("[cache] HIT user=%s provider=%s", user_id, tag[0])
             return list(cached.records), cached.fetched_at
     # Local strong ref: the weakly-held lock must outlive being awaited on.
     lock = _locks.get(user_id)
@@ -51,8 +64,10 @@ async def get_records(
         if cached is not None and cached.tag == tag and (
             not refresh or (waited and cached.fetched_at >= requested_at)
         ):
+            logger.info("[cache] HIT user=%s provider=%s", user_id, tag[0])
             return list(cached.records), cached.fetched_at
         generation = _generations.get(user_id, 0)
+        logger.info("[cache] MISS user=%s -> fetching from %s", user_id, tag[0])
         records = await storage.get_all(EntryFilter())
         fetched_at = datetime.now(timezone.utc)
         # An invalidate() during the read wins: never cache data read before it.
@@ -61,12 +76,42 @@ async def get_records(
         return list(records), fetched_at
 
 
+async def get_summary(
+    storage: StorageStrategy, user_id: int, tag: StorageTag,
+    date_from: date, date_to: date, refresh: bool = False,
+) -> Tuple[SummaryTotals, datetime]:
+    """Per-currency totals for one range and when they were read (60-second TTL).
+
+    Keyed by range as well as user and storage tag, and sharing the records'
+    generation counter: an invalidate() during the read wins here too. The
+    returned totals are shared with other cache hits and must never be mutated.
+    """
+    key = (user_id, tag, date_from, date_to)
+    if not refresh:
+        cached = _summaries.get(key)
+        if cached is not None:
+            logger.info("[cache] HIT summary user=%s provider=%s %s..%s",
+                        user_id, tag[0], date_from, date_to)
+            return cached.totals, cached.generated_at
+    generation = _generations.get(user_id, 0)
+    logger.info("[cache] MISS summary user=%s -> fetching from %s", user_id, tag[0])
+    totals = await storage.get_summary(date_from, date_to)
+    generated_at = datetime.now(timezone.utc)
+    if _generations.get(user_id, 0) == generation:
+        _summaries[key] = _SummaryEntry(generated_at=generated_at, totals=totals)
+    return totals, generated_at
+
+
 def invalidate(user_id: int) -> None:
     _records.pop(user_id, None)
+    # Summaries are keyed by (user, tag, range), so drop the user's entries by scan.
+    for key in [key for key in _summaries if key[0] == user_id]:
+        _summaries.pop(key, None)
     _generations[user_id] = _generations.get(user_id, 0) + 1
 
 
 def clear() -> None:
     _records.clear()
+    _summaries.clear()
     _generations.clear()
     _locks.clear()

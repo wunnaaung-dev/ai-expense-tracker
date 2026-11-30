@@ -13,6 +13,9 @@ from services.entries.entry_defaults import EntryDefaults
 from services.extraction.gemini_extractor import _currency
 from services.notion.notion_storage_service import NotionStorageService
 from services.notion.property_config import build_properties, parse_notion_page
+from tests.notion_fixtures import FIELD_IDS, add_properties, ds_properties, schema, with_ids
+
+SCHEMA = schema()
 from tests.test_entries import FakeExtractor, entry_from, entry_service
 from tests.test_expense_schema import RecordingStorage
 
@@ -66,34 +69,36 @@ async def test_saving_never_changes_the_default_currency():
     # "Mohinga 3,500 Ks" -> MMK detected and saved; "Lunch 120" (no signal) still gets the setting.
     service, db, user = entry_service(FakeExtractor(expense("Mohinga", currency="MMK")), currency="THB")
     first = await service.extract_text("expense", "Mohinga 3,500 Ks")
-    assert (first.draft.currency, first.draft.currency_source) == ("MMK", "detected")
+    assert (first.drafts[0].currency, first.drafts[0].currency_source) == ("MMK", "detected")
 
-    await service.save(entry_from(first.draft), RecordingStorage())
+    await service.save(entry_from(first.drafts[0]), RecordingStorage())
     assert (user.default_currency, db.commits) == ("THB", 0)
 
     service.text_extraction = FakeExtractor(expense("Lunch"))
     second = await service.extract_text("expense", "Lunch 120")
-    assert (second.draft.currency, second.draft.currency_source) == ("THB", "default")
+    assert (second.drafts[0].currency, second.drafts[0].currency_source) == ("THB", "default")
 
 
 # --- Notion ---------------------------------------------------------------------
 
 def test_notion_writes_currency_and_old_pages_read_as_thb():
-    properties = build_properties(expense(currency="MMK"))
-    assert properties["Currency"] == {"select": {"name": "MMK"}}
+    properties = build_properties(expense(currency="MMK"), SCHEMA)
+    assert properties[FIELD_IDS["currency"]] == {"select": {"name": "MMK"}}
 
-    page = {"properties": dict(properties)}
-    assert parse_notion_page(page).currency == "MMK"
+    # A page as Notion returns it: keyed by (any) name, each value carrying its id.
+    page = {"properties": {f"prop {pid}": {**value, "id": pid} for pid, value in properties.items()}}
+    assert parse_notion_page(page, SCHEMA).currency == "MMK"
 
-    del page["properties"]["Currency"]
-    assert parse_notion_page(page).currency == "THB"
-    page["properties"]["Currency"] = {"select": None}
-    assert parse_notion_page(page).currency == "THB"
+    del page["properties"][f"prop {FIELD_IDS['currency']}"]
+    assert parse_notion_page(page, SCHEMA).currency == "THB"
+    page["properties"]["Currency"] = {"id": FIELD_IDS["currency"], "select": None}
+    assert parse_notion_page(page, SCHEMA).currency == "THB"
 
 
 class FakeDataSources:
-    def __init__(self, properties):
+    def __init__(self, properties, pages=()):
         self.properties = properties
+        self.pages = list(pages)
         self.updates = []
         self.queries = []
 
@@ -102,11 +107,11 @@ class FakeDataSources:
 
     async def update(self, data_source_id, properties):
         self.updates.append(properties)
-        self.properties.update(properties)
+        add_properties(self.properties, properties)
 
     async def query(self, data_source_id, **body):
         self.queries.append(body)
-        return {"results": [], "next_cursor": None}
+        return {"results": list(self.pages), "next_cursor": None}
 
 
 class FakePages:
@@ -117,63 +122,61 @@ class FakePages:
         self.created.append(properties)
 
 
-def notion_with(properties):
+def notion_with(properties, pages=()):
     service = NotionStorageService(token="t", database_id="db")
     service._data_source_id = "ds"
-    service.client = SimpleNamespace(data_sources=FakeDataSources(properties), pages=FakePages())
+    service.client = SimpleNamespace(data_sources=FakeDataSources(properties, pages), pages=FakePages())
     return service
 
 
+def notion_page(page_id, currency=None, entry_type=None):
+    properties = {"Amount": {"number": 10}, "Date": {"date": {"start": "2026-10-22"}}}
+    if currency is not None:
+        properties["Currency"] = {"select": {"name": currency}}
+    if entry_type is not None:
+        properties["Type"] = {"select": {"name": entry_type}}
+    return {"id": page_id, "properties": with_ids(properties)}
+
+
 async def test_notion_adds_missing_currency_property_on_write():
-    service = notion_with({"Name": {}})
+    service = notion_with(ds_properties("description", "amount", "date"))
     await service.insert_many([expense(currency="USD")])
-    assert list(service.client.data_sources.updates[0]) == ["Currency", "Type"]
-    assert service.client.pages.created[0]["Currency"] == {"select": {"name": "USD"}}
+    assert list(service.client.data_sources.updates[0]) == ["Category", "Currency", "Type"]
+    assert service.client.pages.created[0]["new-Currency"] == {"select": {"name": "USD"}}
 
     await service.insert_many([expense(currency="USD")])
     assert len(service.client.data_sources.updates) == 1
 
 
-async def test_notion_currency_filter():
-    service = notion_with({"Currency": {}})
-    await service.get_all(EntryFilter(currency="MMK"))
-    await service.get_all(EntryFilter(currency="THB"))
-    mmk, thb = service.client.data_sources.queries
-    assert mmk["filter"] == {"property": "Currency", "select": {"equals": "MMK"}}
-    assert {"property": "Currency", "select": {"is_empty": True}} in thb["filter"]["or"]
+async def test_notion_filters_currency_and_type_after_reading():
+    # Not pushed down to Notion (select equals is case-sensitive); option names match case-insensitively.
+    service = notion_with(ds_properties(), pages=[
+        notion_page("mmk-income", currency="mmk", entry_type="Income"),
+        notion_page("thb-expense", currency="THB", entry_type="expense"),
+        notion_page("legacy"),  # no currency / type: THB expense
+    ])
+
+    mmk = await service.get_all(EntryFilter(currency="MMK", entry_type="income"))
+    thb = await service.get_all(EntryFilter(currency="THB"))
+    expenses = await service.get_all(EntryFilter(entry_type="expense"))
+
+    assert [r.id for r in mmk] == ["mmk-income"]
+    assert sorted(r.id for r in thb) == ["legacy", "thb-expense"]
+    assert sorted(r.id for r in expenses) == ["legacy", "thb-expense"]
+    assert all("filter" not in query for query in service.client.data_sources.queries)
 
 
-async def test_notion_without_currency_property_is_all_thb():
-    service = notion_with({"Name": {}})
+async def test_notion_without_currency_or_type_property_is_all_thb_expense():
+    service = notion_with(ds_properties("description", "amount", "date"), pages=[notion_page("p-1")])
     assert await service.get_all(EntryFilter(currency="USD")) == []
-    await service.get_all(EntryFilter(currency="THB"))
-    assert "filter" not in service.client.data_sources.queries[0]
-
-
-
-async def test_notion_type_filter():
-    service = notion_with({"Type": {}})
-    await service.get_all(EntryFilter(entry_type="income"))
-    await service.get_all(EntryFilter(entry_type="expense"))
-    income, expense_query = service.client.data_sources.queries
-    assert income["filter"] == {"property": "Type", "select": {"equals": "income"}}
-    assert {"property": "Type", "select": {"is_empty": True}} in expense_query["filter"]["or"]
-
-
-async def test_notion_without_type_property_is_all_expense():
-    service = notion_with({"Name": {}})
     assert await service.get_all(EntryFilter(entry_type="income")) == []
-    await service.get_all(EntryFilter(entry_type="expense"))
-    assert "filter" not in service.client.data_sources.queries[0]
+    assert [r.id for r in await service.get_all(EntryFilter(currency="THB", entry_type="expense"))] == ["p-1"]
 
 
-async def test_notion_combines_currency_and_type_filters():
-    service = notion_with({"Currency": {}, "Type": {}})
-    await service.get_all(EntryFilter(currency="MMK", entry_type="income"))
-    assert service.client.data_sources.queries[0]["filter"] == {"and": [
-        {"property": "Currency", "select": {"equals": "MMK"}},
-        {"property": "Type", "select": {"equals": "income"}},
-    ]}
+async def test_notion_unknown_currency_option_is_skipped(caplog):
+    service = notion_with(ds_properties(), pages=[notion_page("eur", currency="EUR"), notion_page("ok")])
+    assert [r.id for r in await service.get_all(EntryFilter())] == ["ok"]
+    assert "eur" in caplog.text
 
 # --- router ---------------------------------------------------------------------
 

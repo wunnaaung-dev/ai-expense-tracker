@@ -45,14 +45,14 @@ async def make_user(db, provider, status=None, target_id="target-1", credentials
 
 async def test_ready_google_user_gets_sheets_storage(db):
     user = await make_user(db, "google_sheets", STATUS_READY)
-    storage = await get_storage_service(db=db, current_user=user)
+    storage = await get_storage_service(db=db, current_user=user, http_client=None)
     assert isinstance(storage, GoogleSheetsStorage)
     assert storage.spreadsheet_id == "target-1"
 
 
 async def test_ready_notion_user_gets_notion_storage(db):
     user = await make_user(db, "notion", STATUS_READY)
-    storage = await get_storage_service(db=db, current_user=user)
+    storage = await get_storage_service(db=db, current_user=user, http_client=None)
     assert isinstance(storage, NotionStorageService)
 
 
@@ -60,21 +60,21 @@ async def test_ready_notion_user_gets_notion_storage(db):
 async def test_not_ready_status_is_reported(db, status):
     user = await make_user(db, "google_sheets", status)
     with pytest.raises(StorageNotReadyError) as error:
-        await get_storage_service(db=db, current_user=user)
+        await get_storage_service(db=db, current_user=user, http_client=None)
     assert error.value.status == status
 
 
 async def test_no_storage_row_is_none(db):
     user = await make_user(db, "notion")
     with pytest.raises(StorageNotReadyError) as error:
-        await get_storage_service(db=db, current_user=user)
+        await get_storage_service(db=db, current_user=user, http_client=None)
     assert error.value.status == "none"
 
 
 async def test_revoked_google_grant_sets_needs_permission(db):
     user = await make_user(db, "google_sheets", STATUS_READY, credentials={"access_token": "x", "expires_at": 0})
     with pytest.raises(GooglePermissionError):
-        await get_storage_service(db=db, current_user=user)
+        await get_storage_service(db=db, current_user=user, http_client=None)
     config = await db.get(UserStorageConfig, 1)
     assert config.storage_status == STATUS_NEEDS_PERMISSION
 

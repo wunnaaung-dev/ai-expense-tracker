@@ -7,12 +7,17 @@ from datetime import date
 from constants.categories import CATEGORIES_BY_TYPE
 
 EntryType = Literal["expense", "income"]
-ExpenseSource = Literal["text", "slip", "voice", "manual"]
+ExpenseSource = Literal["text", "slip", "voice", "manual", "import"]
 ExtractMode = Literal["text", "slip", "voice"]
 Currency = Literal["THB", "MMK", "USD"]
 # How a draft value was decided: read from the input, or the user's setting.
 DefaultSource = Literal["detected", "default"]
 PaymentChannel = Literal["Cash", "Bank"]
+
+# A class-body field named `date` shadows the `date` type inside its own annotation,
+# so `date: date = None` in `EntryUpdate` collapses the annotation to NoneType and
+# rejects every real value ("Input should be None"). Annotate through this alias instead.
+EntryDate = date
 
 class ExpenseData(BaseModel):
     date: date
@@ -73,11 +78,28 @@ class EntryDraft(BaseModel):
     source_line: str
     slip_hash: Optional[str] = None
 
-class ExtractResponse(BaseModel):
+class FileExtractResult(BaseModel):
+    """One uploaded slip's outcome, in the order the files were sent.
+
+    Only set for mode=slip: a multi-photo request reports each photo here so the
+    client knows which one was a duplicate or unreadable while the others drafted.
+    """
+    filename: str
     status: Literal["draft", "duplicate", "unreadable"]
-    draft: Optional[EntryDraft] = None
+
+
+class ExtractResponse(BaseModel):
+    """One draft per expense the AI found; the review screen shows them all.
+
+    `drafts` is empty exactly when nothing could be extracted (`duplicate` or
+    `unreadable`), so the frontend only branches on `status`.
+    """
+    status: Literal["draft", "duplicate", "unreadable"]
+    drafts: List[EntryDraft] = []
     # Set for "unreadable" so the frontend can word the message per input mode.
     mode: Optional[ExtractMode] = None
+    # Per-photo breakdown for slip mode (empty for text and voice).
+    files: List[FileExtractResult] = []
 
 class EntryCreate(BaseModel):
     """The reviewed entry. Saved as is: Gemini is not run again."""
@@ -112,19 +134,52 @@ class EntrySaveResponse(BaseModel):
     # Link to the saved row ("Open in Google Sheets"); None when it can't be built.
     storage_url: Optional[str] = None
 
+class EntryBatchCreate(BaseModel):
+    """The reviewed drafts from one extract, saved in one call.
+
+    Slips carry their own `slip_hash`; the service claims every hash before
+    writing, so a slip already saved elsewhere fails as its own item while the
+    rest of the batch still lands. The same hash twice in one payload is a
+    client bug — it would fail against itself — so it is refused up front.
+    """
+    entries: List[EntryCreate] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_slip_hashes(self) -> "EntryBatchCreate":
+        hashes = [entry.slip_hash for entry in self.entries if entry.slip_hash]
+        if len(hashes) != len(set(hashes)):
+            raise ValueError("the same slip_hash appears twice in one batch")
+        return self
+
+class BatchItemResult(BaseModel):
+    """One item's outcome, in the order the entries were sent."""
+    status: Literal["success", "failed"]
+    entry: ExpenseData
+    # Link to the saved row; None when it can't be built or the item failed.
+    storage_url: Optional[str] = None
+    error: Optional[str] = None
+
+class BatchSaveResponse(BaseModel):
+    results: List[BatchItemResult]
+
+
 class EntryUpdate(BaseModel):
     """PATCH body: only the fields sent are changed (mirrors UserSettingsUpdate).
 
-    `id` and `source` are deliberately absent — the first identifies the record and the
-    second records how it was captured, so neither is user-editable.
+    Defaults are None but the types aren't Optional, so an explicit null is a 422.
+    `date` annotates through the `EntryDate` alias: a field named `date` shadows the
+    `date` type in the class body, which would collapse its annotation to NoneType.
+
+    `id`, `source` and `type` are deliberately absent — the first identifies the record,
+    the second records how it was captured, and the third is fixed by which endpoint
+    (`/expense/{id}` or `/income/{id}`) the patch goes through, so none is user-editable.
     """
     model_config = ConfigDict(extra="forbid")
 
-    date: date = None
+    date: EntryDate = None
     amount: float = None
     description: str = None
     category: str = None
-    type: EntryType = None
     payment_channel: PaymentChannel = None
     currency: Currency = None
 

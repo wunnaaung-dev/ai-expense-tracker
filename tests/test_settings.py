@@ -93,3 +93,26 @@ def test_cors_origins_drop_the_removed_preview_and_backend_urls(monkeypatch):
     assert "http://localhost:5173" in origins
     assert not any("onrender.com" in origin for origin in origins)
     assert not any("8ptxvxpby" in origin for origin in origins)
+
+
+def test_thinking_level_defaults_to_low(monkeypatch):
+    monkeypatch.delenv("GEMINI_THINKING_LEVEL", raising=False)
+    assert Settings(_env_file=None).gemini_thinking_level == "low"
+
+
+@pytest.mark.parametrize("value", ["minimal", "low", "medium", "high"])
+def test_settings_accept_the_documented_thinking_levels(monkeypatch, value):
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", value)
+    assert Settings(_env_file=None).gemini_thinking_level == value
+
+
+def test_settings_normalise_the_thinking_level(monkeypatch):
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "  MEDIUM  ")
+    assert Settings(_env_file=None).gemini_thinking_level == "medium"
+
+
+def test_settings_reject_an_unknown_thinking_level(monkeypatch):
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "turbo")
+    with pytest.raises(ValidationError) as excinfo:
+        Settings(_env_file=None)
+    assert "GEMINI_THINKING_LEVEL" in str(excinfo.value)

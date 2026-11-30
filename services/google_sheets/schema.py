@@ -16,10 +16,13 @@ META_SHEET_KEY = "et_sheet"
 META_SHEET_VALUE = "transactions"
 META_FIELD_KEY = "et_field"
 META_SCHEMA_KEY = "et_schema_version"
-SCHEMA_VERSION = "1"
+# Bumped whenever an older sheet's setup is out of date (dropdowns that changed,
+# ...). "2" added "import" to the Source dropdown; resolve_columns re-applies the
+# affected validations once per bump (see schema_version_request).
+SCHEMA_VERSION = "2"
 
 TYPE_VALUES = ("expense", "income")
-SOURCE_VALUES = ("text", "slip", "voice", "manual")
+SOURCE_VALUES = ("text", "slip", "voice", "manual", "import")
 CURRENCY_VALUES = CURRENCIES
 
 
@@ -184,3 +187,30 @@ def build_setup_requests(sheet_id: int) -> list[dict]:
         _metadata(META_SCHEMA_KEY, SCHEMA_VERSION, {"spreadsheet": True}),
         *build_tab_requests(sheet_id),
     ]
+
+
+def schema_version_request() -> dict:
+    """batchUpdate request stamping SCHEMA_VERSION on the spreadsheet itself.
+
+    The stamp is part of the same batch as the validation re-application, so an
+    upgrade runs exactly once per version: the next resolve reads the new
+    version and stands down.
+    """
+    return {
+        "updateDeveloperMetadata": {
+            "dataFilters": [
+                {
+                    "developerMetadataLookup": {
+                        "metadataKey": META_SCHEMA_KEY,
+                        "locationType": "SPREADSHEET",
+                    }
+                }
+            ],
+            "developerMetadata": {
+                "metadataKey": META_SCHEMA_KEY,
+                "metadataValue": SCHEMA_VERSION,
+                "visibility": "PROJECT",
+            },
+            "fields": "metadataKey,metadataValue,visibility",
+        }
+    }

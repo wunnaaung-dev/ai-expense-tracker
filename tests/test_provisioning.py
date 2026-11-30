@@ -23,7 +23,7 @@ from services.auth.auth_service import (
 )
 from services.google.errors import GoogleApiError
 from services.google_sheets.provisioning import SheetsProvisioningService
-from services.google_sheets.schema import FIELDS
+from services.google_sheets.schema import FIELDS, META_SCHEMA_KEY, SCHEMA_VERSION
 from tests.fake_google import FakeGoogle
 from tests.test_google_login import google_token
 
@@ -66,7 +66,7 @@ async def test_first_login_creates_exactly_one_spreadsheet(db, fake):
 
     keys = [(m["key"], m["value"]) for m in spreadsheet.metadata]
     assert ("et_sheet", "transactions") in keys
-    assert ("et_schema_version", "1") in keys
+    assert (META_SCHEMA_KEY, SCHEMA_VERSION) in keys
     assert sorted(v for k, v in keys if k == "et_field") == sorted(f.name for f in FIELDS)
 
     validations = [r for r in spreadsheet.other_requests if "setDataValidation" in r]

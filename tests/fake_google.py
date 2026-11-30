@@ -91,6 +91,8 @@ class FakeGoogle:
         self.create_calls = 0
         self.create_delay = 0.0
         self.fail: dict[str, Exception] = {}
+        # Batched multi-range reads (the summary's five columns), for call-count assertions.
+        self.grid_multi_calls = 0
 
     # --- helpers --------------------------------------------------------------
 
@@ -201,6 +203,17 @@ class FakeGoogle:
                 )
             spreadsheet.metadata.append(entry)
             return {}
+        if kind == "updateDeveloperMetadata":
+            lookup = body["dataFilters"][0]["developerMetadataLookup"]
+            updated = body["developerMetadata"]
+            for meta in spreadsheet.metadata:
+                if meta["key"] != lookup["metadataKey"]:
+                    continue
+                if lookup.get("locationType") == "SPREADSHEET" and meta["kind"] != "spreadsheet":
+                    continue
+                meta["value"] = updated["metadataValue"]
+                return {}
+            raise GoogleApiError(404, "No matching developer metadata was found.")
         if kind == "appendCells":
             tab = spreadsheet.tab(body["sheetId"])
             for row in body["rows"]:
@@ -266,6 +279,14 @@ class FakeGoogle:
 
     async def get_grid_values(self, spreadsheet_id: str, grid_range: dict) -> list[list]:
         self._check("get_grid_values")
+        return self._slice(spreadsheet_id, grid_range)
+
+    async def get_grid_values_multi(self, spreadsheet_id: str, grid_ranges: list[dict]) -> list[list[list]]:
+        self._check("get_grid_values_multi")
+        self.grid_multi_calls += 1
+        return [self._slice(spreadsheet_id, grid_range) for grid_range in grid_ranges]
+
+    def _slice(self, spreadsheet_id: str, grid_range: dict) -> list[list]:
         tab = self._get(spreadsheet_id).tab(grid_range["sheetId"])
         grid = tab.grid()
         rows = grid[grid_range.get("startRowIndex", 0):grid_range.get("endRowIndex")]

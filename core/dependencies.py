@@ -1,3 +1,6 @@
+from typing import Any, AsyncIterator, Dict, Union
+
+import httpx
 from fastapi import Depends
 from notion_client import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,9 +22,11 @@ from services.extraction.abstract_text_extraction_strategy import TextExtraction
 from services.extraction.gemini_extractor import GeminiExtractor
 from services.google.credentials import get_google_access_token
 from services.google.errors import GooglePermissionError
-from services.google.google_api import GoogleApi
+from services.google.google_api import REQUEST_TIMEOUT_SECONDS, GoogleApi
 from services.google_sheets.google_sheets_storage import GoogleSheetsStorage
 from services.google_sheets.provisioning import SheetsProvisioningService
+from services.importer.abstract_mapping_strategy import ColumnMappingStrategy
+from services.importer.import_service import ImportService
 from services.insights.insights_service import InsightsService
 from services.notion.notion_storage_service import NotionStorageService
 from services.notion.provisioning import NotionProvisioningService
@@ -34,11 +39,25 @@ from services.storage.storage_config_service import StorageConfigService
 from services.storage.user_storage import get_storage_config, set_storage_status
 
 
+async def get_google_http_client() -> AsyncIterator[httpx.AsyncClient]:
+    """ONE httpx client per request for every Google (Sheets/Drive/OAuth) call.
+
+    Without it each call opened a fresh connection (a TCP+TLS handshake to
+    Google), and one batch save makes about six of them. FastAPI caches this
+    per request, so every dependency below shares the instance, and the
+    `async with` closes it after the response is sent.
+    """
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+        yield client
+
+
 def get_sheets_provisioning_service(
     db: AsyncSession = Depends(get_db),
+    http_client: httpx.AsyncClient = Depends(get_google_http_client),
 ) -> SheetsProvisioningService:
     async def api_factory(config: UserStorageConfig) -> GoogleApi:
-        return GoogleApi(await get_google_access_token(db, config))
+        token = await get_google_access_token(db, config, http_client=http_client)
+        return GoogleApi(token, http_client=http_client)
 
     return SheetsProvisioningService(db, api_factory)
 
@@ -46,9 +65,10 @@ def get_sheets_provisioning_service(
 async def build_sheets_storage(
     db: AsyncSession,
     config: UserStorageConfig,
+    http_client: httpx.AsyncClient,
 ) -> GoogleSheetsStorage:
     try:
-        token = await get_google_access_token(db, config)
+        token = await get_google_access_token(db, config, http_client=http_client)
     except GooglePermissionError:
         await set_storage_status(db, config, STATUS_NEEDS_PERMISSION)
         raise
@@ -57,29 +77,65 @@ async def build_sheets_storage(
         await set_storage_status(db, config, status)
 
     return GoogleSheetsStorage(
-        api=GoogleApi(token),
+        api=GoogleApi(token, http_client=http_client),
         spreadsheet_id=config.target_id,
         user_id=config.user_id,
         on_status=on_status,
     )
 
 
+def build_notion_storage(db: AsyncSession, config: UserStorageConfig) -> NotionStorageService:
+    """The user's Notion database, saving its property map and schema status back to `config`."""
+
+    async def on_schema(schema_map: Dict[str, Any]) -> None:
+        config.schema_map = schema_map
+        await db.commit()
+
+    async def on_status(status: str) -> None:
+        await set_storage_status(db, config, status)
+
+    return NotionStorageService(
+        token=decrypt_credentials(config.encrypted_credentials)["access_token"],
+        database_id=config.target_id,
+        schema_map=config.schema_map,
+        on_schema=on_schema,
+        on_status=on_status,
+    )
+
+
+async def get_repairable_storage(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    http_client: httpx.AsyncClient = Depends(get_google_http_client),
+) -> Union[GoogleSheetsStorage, NotionStorageService]:
+    """The default provider's storage regardless of schema state (used by repair)."""
+    provider = current_user.default_storage_provider
+    config = await get_storage_config(db, current_user.id, provider)
+    if config is None or not config.target_id:
+        raise StorageNotReadyError(config.storage_status if config else STATUS_NONE)
+    if provider == NOTION_PROVIDER:
+        return build_notion_storage(db, config)
+    return await build_sheets_storage(db, config, http_client)
+
+
 async def get_sheets_storage(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    http_client: httpx.AsyncClient = Depends(get_google_http_client),
 ) -> GoogleSheetsStorage:
     """The user's spreadsheet regardless of schema state (used by repair)."""
     config = await get_storage_config(db, current_user.id, GOOGLE_SHEETS_PROVIDER)
     if config is None or not config.target_id:
         raise StorageNotReadyError(config.storage_status if config else STATUS_NONE)
-    return await build_sheets_storage(db, config)
+    return await build_sheets_storage(db, config, http_client)
 
 
 def get_auth_service(
     db: AsyncSession = Depends(get_db),
     provisioning: SheetsProvisioningService = Depends(get_sheets_provisioning_service),
+    http_client: httpx.AsyncClient = Depends(get_google_http_client),
 ) -> AuthService:
-    return AuthService(db, provisioning)
+    return AuthService(db, provisioning, google_http_client=http_client)
 
 
 def get_notion_provisioning_service(
@@ -97,6 +153,7 @@ def get_storage_config_service(
 async def get_storage_service(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    http_client: httpx.AsyncClient = Depends(get_google_http_client),
 ) -> StorageStrategy:
     """The backend for the user's default provider, only once it's ready."""
     provider = current_user.default_storage_provider
@@ -106,10 +163,9 @@ async def get_storage_service(
         raise StorageNotReadyError(storage_status)
 
     if provider == NOTION_PROVIDER:
-        token = decrypt_credentials(config.encrypted_credentials)["access_token"]
-        return NotionStorageService(token=token, database_id=config.target_id)
+        return build_notion_storage(db, config)
     if provider == GOOGLE_SHEETS_PROVIDER:
-        return await build_sheets_storage(db, config)
+        return await build_sheets_storage(db, config, http_client)
     raise StorageNotReadyError(STATUS_NONE)
 
 
@@ -169,11 +225,32 @@ def get_entry_service(
     defaults: EntryDefaults = Depends(get_entry_defaults),
     current_user: User = Depends(get_current_user),
 ) -> EntryService:
+    # A plain int: the hook runs after DB work, when the ORM user may be expired.
+    user_id = current_user.id
     return EntryService(
         image_extraction=image_extraction,
         text_extraction=text_extraction,
         audio_extraction=audio_extraction,
         dedup=dedup,
         defaults=defaults,
-        on_saved=lambda: record_cache.invalidate(current_user.id),
+        on_saved=lambda: record_cache.invalidate(user_id),
+    )
+
+
+def get_column_mapping_service() -> ColumnMappingStrategy:
+    return GeminiExtractor()
+
+
+def get_import_service(
+    mapping_strategy: ColumnMappingStrategy = Depends(get_column_mapping_service),
+    dedup: DuplicateChecker = Depends(get_duplicate_checker),
+    defaults: EntryDefaults = Depends(get_entry_defaults),
+    current_user: User = Depends(get_current_user),
+) -> ImportService:
+    user_id = current_user.id
+    return ImportService(
+        mapping_strategy=mapping_strategy,
+        dedup=dedup,
+        defaults=defaults,
+        on_saved=lambda: record_cache.invalidate(user_id),
     )

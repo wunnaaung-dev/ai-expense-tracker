@@ -8,7 +8,7 @@ from core.dependencies import (
     get_entry_service,
     get_insights_service,
     get_sheets_provisioning_service,
-    get_sheets_storage,
+    get_repairable_storage,
     get_storage_service,
     get_storage_tag,
 )
@@ -19,7 +19,8 @@ from schemas.storage import StorageStatusResponse
 from services.insights.insights_service import InsightsService
 from services.storage import record_cache
 from services.storage.filters import matches
-from services.storage.pagination import paginate
+from services.storage.pagination import Page, paginate
+from tests.notion_fixtures import FIELD_IDS, ds_properties
 from tests.test_currency import notion_with
 from tests.test_entries import FakeExtractor, entry_service
 from tests.test_expense_schema import RecordingStorage
@@ -51,6 +52,14 @@ def test_paginate_last_partial_page():
 def test_paginate_past_the_end_keeps_totals():
     page = paginate([entry()], page=4, page_size=10)
     assert page.content == [] and page.total_elements == 1 and page.total_pages == 1 and page.last
+
+
+def test_paginate_is_generic():
+    """paginate is domain-free: it works on any sequence, not just ExpenseData."""
+    page = paginate(["a", "b", "c"], page=2, page_size=2)
+    assert isinstance(page, Page) and page.content == ["c"]
+    assert page.total_elements == 3 and page.total_pages == 2
+    assert not page.first and page.last
 
 
 # --- matches ------------------------------------------------------------------------
@@ -256,15 +265,15 @@ def test_save_update_delete_and_repair_invalidate_the_list_cache(client):
     http.get("/api/v1/expense")
     assert len(ListStorage.calls) == 2  # save invalidated the cache
 
-    assert http.patch(f"/api/v1/entries/{record_id}", json={"amount": 150}).status_code == 200
+    assert http.patch(f"/api/v1/expense/{record_id}", json={"amount": 150}).status_code == 200
     http.get("/api/v1/expense")
     assert len(ListStorage.calls) == 3  # update invalidated it
 
-    assert http.delete(f"/api/v1/entries/{record_id}").status_code == 204
+    assert http.delete(f"/api/v1/expense/{record_id}").status_code == 204
     http.get("/api/v1/expense")
     assert len(ListStorage.calls) == 4  # delete invalidated it
 
-    app.dependency_overrides[get_sheets_storage] = lambda: StubSheets()
+    app.dependency_overrides[get_repairable_storage] = lambda: StubSheets()
     app.dependency_overrides[get_sheets_provisioning_service] = lambda: StubProvisioning()
     assert http.post("/api/v1/storage/repair").status_code == 200
     assert StubSheets.repairs == 1
@@ -286,7 +295,7 @@ def test_a_tag_change_is_a_cache_miss(client):
 # --- Notion ---------------------------------------------------------------------------
 
 async def test_notion_date_filter_sort_and_cursor_loop():
-    service = notion_with({"Type": {}})
+    service = notion_with(ds_properties())
     pages = iter([
         {"results": [], "next_cursor": "c1", "has_more": True},
         {"results": [], "next_cursor": None, "has_more": False},
@@ -300,10 +309,10 @@ async def test_notion_date_filter_sort_and_cursor_loop():
     await service.get_all(EntryFilter(entry_type="income", date_from=date(2026, 10, 1), date_to=date(2026, 10, 31)))
 
     first, second = service.client.data_sources.queries
+    # Dates by property id; type is filtered after reading (select equals is case-sensitive).
     assert first["filter"] == {"and": [
-        {"property": "Type", "select": {"equals": "income"}},
-        {"property": "Date", "date": {"on_or_after": "2026-10-01"}},
-        {"property": "Date", "date": {"on_or_before": "2026-10-31"}},
+        {"property": FIELD_IDS["date"], "date": {"on_or_after": "2026-10-01"}},
+        {"property": FIELD_IDS["date"], "date": {"on_or_before": "2026-10-31"}},
     ]}
     assert first["sorts"] == [{"property": "Date", "direction": "descending"}]
     assert "start_cursor" not in first and second["start_cursor"] == "c1"

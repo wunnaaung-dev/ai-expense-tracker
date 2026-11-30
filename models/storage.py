@@ -1,4 +1,4 @@
-from sqlalchemy import CheckConstraint, Column, Integer, String, DateTime, ForeignKey, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, CheckConstraint, Column, Integer, String, DateTime, ForeignKey, Text, UniqueConstraint
 from datetime import datetime, timezone
 from constants.storage_status import STATUS_NONE, STORAGE_STATUSES
 from .base import Base
@@ -34,8 +34,19 @@ class UserStorageConfig(Base):
     storage_status = Column(String, nullable=False, default=STATUS_NONE, server_default=STATUS_NONE)
     # Also the provisioning lease start while storage_status is "provisioning".
     status_changed_at = Column(DateTime(timezone=True), nullable=True)
+    # Notion: {"target_id": <database id>, "fields": {field: property id}}. Properties are
+    # addressed by their stable id, so users can rename them. A map for another
+    # target_id is ignored, so re-creating the database needs no reset here.
+    schema_map = Column(JSON, nullable=True)
 
 class ExpensesDedup(Base):
+    """Seen hashes for one user: slip image hashes **and** import row hashes.
+
+    The two never collide — row hashes are namespaced `row:v1` (see
+    `DuplicateChecker.compute_row_hash`) — so one table serves both dedup paths
+    without a migration.
+    """
+
     __tablename__ = "expenses_dedup"
     __table_args__ = (
         UniqueConstraint("user_id", "hash", name="uq_expenses_dedup_user_hash"),
@@ -43,6 +54,10 @@ class ExpensesDedup(Base):
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     hash = Column(String, index=True, nullable=False)
+    # Set when a write ended in "may have landed": the claim is kept and the next
+    # claim of this hash checks storage for `record_id` before answering duplicate.
+    pending = Column(Boolean, nullable=False, default=False, server_default="false")
+    record_id = Column(String, nullable=True)
     created_at = Column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

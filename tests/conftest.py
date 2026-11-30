@@ -45,3 +45,13 @@ def clear_record_cache():
     record_cache.clear()
     yield
     record_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def clear_notion_schema_cache():
+    """The Notion property cache is per process and keyed by database id, which tests reuse."""
+    from services.notion.notion_storage_service import _properties_cache
+
+    _properties_cache.clear()
+    yield
+    _properties_cache.clear()

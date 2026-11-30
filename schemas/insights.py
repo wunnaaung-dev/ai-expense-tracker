@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Annotated, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from schemas.expense import Currency, EntryType
 
@@ -116,6 +116,43 @@ class MonthRow(MonthTotal):
 class MonthlyReport(BaseModel):
     months: List[MonthRow]
     total: MonthTotal
+
+
+# --- period summary (the Income vs Expense donut) ------------------------------------
+# Unlike the rest of Insights (snake_case), these aliases are camelCase: that is
+# the contract the donut was written against.
+
+class SummaryPeriod(BaseModel):
+    """The range the summary covers, both ends inclusive (`from`/`to` in JSON)."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    date_from: date = Field(alias="from")
+    date_to: date = Field(alias="to")
+
+
+class CurrencySummary(BaseModel):
+    """One currency's totals for the period; money is a string so 2 dp / 0 dp survive."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    currency: Currency
+    income: str
+    expense: str
+    net: str
+    income_count: int = Field(alias="incomeCount")
+    expense_count: int = Field(alias="expenseCount")
+
+
+class SummaryResponse(BaseModel):
+    """Income vs Expense per currency over one range. Totals are never summed across currencies."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    period: SummaryPeriod
+    currencies: List[CurrencySummary]
+    default_currency: Currency = Field(alias="defaultCurrency")
+    # When storage was read; a cache hit returns the original read time.
+    generated_at: datetime = Field(alias="generatedAt")
+    # Rows storage returned that couldn't be read (bad date/amount/type/currency).
+    skipped: int
 
 
 class InsightsResponse(BaseModel):

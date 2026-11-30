@@ -2,7 +2,7 @@ from typing import Any
 
 import httpx
 
-from services.google.errors import GoogleApiError
+from services.google.errors import TRANSPORT_ERROR, GoogleApiError
 
 SHEETS_URL = "https://sheets.googleapis.com/v4/spreadsheets"
 DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
@@ -26,18 +26,34 @@ class GoogleApi:
     """
 
     def __init__(self, access_token: str, http_client: httpx.AsyncClient | None = None):
-        """Store the bearer header; pass `http_client` to reuse one connection per caller."""
+        """Store the bearer header; pass `http_client` to reuse one connection per caller.
+
+        An injected client is never closed here: the owner (the per-request
+        dependency) closes it when the request is over.
+        """
         self._headers = {"Authorization": f"Bearer {access_token}"}
         self._http_client = http_client
+        # Google round trips made through this instance, for the save_many log.
+        self.call_count = 0
 
     # --- transport ----------------------------------------------------------
 
     async def _request(self, method: str, url: str, **kwargs: Any) -> dict:
-        """Send the request with auth headers; interpret the response via `_check`."""
-        if self._http_client is None:
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-                return self._check(await client.request(method, url, headers=self._headers, **kwargs))
-        return self._check(await self._http_client.request(method, url, headers=self._headers, **kwargs))
+        """Send the request with auth headers; interpret the response via `_check`.
+
+        A timeout or network failure becomes GoogleApiError with status 0
+        (TRANSPORT_ERROR), so every caller classifies it like any other Google error.
+        """
+        self.call_count += 1
+        try:
+            if self._http_client is None:
+                async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+                    response = await client.request(method, url, headers=self._headers, **kwargs)
+            else:
+                response = await self._http_client.request(method, url, headers=self._headers, **kwargs)
+        except httpx.TransportError as exc:  # timeouts included
+            raise GoogleApiError(0, f"{type(exc).__name__}: {exc}", TRANSPORT_ERROR) from exc
+        return self._check(response)
 
     @staticmethod
     def _check(response: httpx.Response) -> dict:
@@ -47,8 +63,10 @@ class GoogleApi:
         try:
             error = response.json().get("error", {})
         except ValueError:
-            raise GoogleApiError(response.status_code, response.text)
-        raise GoogleApiError(response.status_code, error.get("message", ""), _error_reason(error))
+            raise GoogleApiError(response.status_code, response.text, headers=response.headers)
+        raise GoogleApiError(
+            response.status_code, error.get("message", ""), _error_reason(error), response.headers
+        )
 
     async def _get(self, url: str, **params: Any) -> dict:
         return await self._request("GET", url, params=params)
@@ -129,19 +147,32 @@ class GoogleApi:
         UNFORMATTED_VALUE returns the underlying value rather than the displayed
         text; an empty range comes back as [].
         """
+        value_ranges = await self._batch_values(spreadsheet_id, [grid_range])
+        return value_ranges[0] if value_ranges else []
+
+    async def get_grid_values_multi(self, spreadsheet_id: str, grid_ranges: list[dict]) -> list[list[list]]:
+        """Raw cell values for several gridRanges in one request — one list of rows
+        per range, in the order the ranges were given.
+
+        Used to read a handful of scattered columns (the summary's five) without
+        pulling the whole row width. Same render options as get_grid_values.
+        """
+        return await self._batch_values(spreadsheet_id, grid_ranges)
+
+    async def _batch_values(self, spreadsheet_id: str, grid_ranges: list[dict]) -> list[list[list]]:
         body = await self._post(
             f"{SHEETS_URL}/{spreadsheet_id}/values:batchGetByDataFilter",
             {
-                "dataFilters": [{"gridRange": grid_range}],
+                "dataFilters": [{"gridRange": grid_range} for grid_range in grid_ranges],
                 "majorDimension": "ROWS",
                 "valueRenderOption": "UNFORMATTED_VALUE",
                 "dateTimeRenderOption": "SERIAL_NUMBER",
             },
         )
-        value_ranges = body.get("valueRanges", [])
-        if not value_ranges:
-            return []
-        return value_ranges[0].get("valueRange", {}).get("values", [])
+        return [
+            value_range.get("valueRange", {}).get("values", [])
+            for value_range in body.get("valueRanges", [])
+        ]
 
     async def update_grid_values(self, spreadsheet_id: str, updates: list[tuple[dict, list[list]]]) -> None:
         """Write raw values to each (gridRange, values) pair in one call.

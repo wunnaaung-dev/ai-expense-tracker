@@ -6,7 +6,7 @@ from constants.storage_status import STATUS_FAILED, STATUS_NEEDS_PERMISSION, STA
 from core.dependencies import (
     get_notion_provisioning_service,
     get_sheets_provisioning_service,
-    get_sheets_storage,
+    get_repairable_storage,
     get_storage_config_service,
 )
 from core.security import get_current_user
@@ -21,7 +21,11 @@ from schemas.storage import (
 )
 from services.google_sheets.google_sheets_storage import GoogleSheetsStorage
 from services.google_sheets.provisioning import SheetsProvisioningService
-from services.notion.notion_storage_service import NoSharedNotionPageError, is_invalid_token_error
+from services.notion.notion_storage_service import (
+    NoSharedNotionPageError,
+    NotionStorageService,
+    is_invalid_token_error,
+)
 from services.notion.provisioning import NotionProvisioningService
 from services.storage import record_cache
 from services.storage.storage_config_service import (
@@ -144,14 +148,18 @@ async def provision_sheets_storage(
 
 
 @router.post("/storage/repair", response_model=StorageStatusResponse)
-async def repair_sheets_storage(
+async def repair_storage(
     current_user: User = Depends(get_current_user),
-    storage: GoogleSheetsStorage = Depends(get_sheets_storage),
+    storage: GoogleSheetsStorage | NotionStorageService = Depends(get_repairable_storage),
     service: SheetsProvisioningService = Depends(get_sheets_provisioning_service),
+    config_service: StorageConfigService = Depends(get_storage_config_service),
 ):
-    # Re-adds missing required columns (or the tab); errors map via core/errors.py.
+    # The default provider's storage. Sheets re-adds missing required columns (or
+    # the tab); Notion re-creates missing required properties. Errors map via core/errors.py.
     await storage.repair()
-    # A rebuilt tab or re-added columns change what every reader sees; the cached
+    # Re-added columns/properties change what every reader sees; the cached
     # records are keyed by (provider, target_id), which repair never changes.
     record_cache.invalidate(current_user.id)
+    if isinstance(storage, NotionStorageService):
+        return await config_service.get_status(current_user.id)
     return await service.get_status(current_user.id)

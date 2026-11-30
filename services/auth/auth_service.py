@@ -2,6 +2,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import httpx
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -62,9 +63,17 @@ class GoogleLoginResult:
 
 
 class AuthService:
-    def __init__(self, db: AsyncSession, provisioning: SheetsProvisioningService | None = None):
+    def __init__(
+        self,
+        db: AsyncSession,
+        provisioning: SheetsProvisioningService | None = None,
+        google_http_client: httpx.AsyncClient | None = None,
+    ):
         self.db = db
         self.provisioning = provisioning
+        # The request's shared Google client; None keeps the standalone path
+        # (tests, direct construction) opening its own connection per call.
+        self._google_http_client = google_http_client
 
     async def delete_account(self, user: User) -> None:
         """Delete the user and everything the server keeps for them. Their Sheet / Notion data is untouched."""
@@ -85,7 +94,7 @@ class AuthService:
             credentials = decrypt_credentials(config.encrypted_credentials)
             token = credentials.get("refresh_token") or credentials.get("access_token")
             if token:
-                await revoke_google_token(token)
+                await revoke_google_token(token, http_client=self._google_http_client)
         except Exception:
             logger.warning("Google token revoke failed for user %s", user_id, exc_info=True)
 

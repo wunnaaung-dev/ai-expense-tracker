@@ -49,3 +49,14 @@ async def test_non_json_error_keeps_body_text():
         await api.get_file("abc")
 
     assert str(info.value) == "Google API error 502: Bad Gateway"
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError])
+async def test_transport_failure_is_a_status_0_google_error(failure):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise failure("no answer", request=request)
+
+    api = GoogleApi("token", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(GoogleApiError) as info:
+        await api.get_file("file-1")
+    assert (info.value.status, info.value.error_reason) == (0, "TRANSPORT_ERROR")

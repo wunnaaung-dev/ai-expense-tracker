@@ -1,9 +1,8 @@
-class SheetSchemaBrokenError(Exception):
-    """Raised when a required column (or the transactions tab) can't be found."""
+from services.storage.errors import StorageSchemaBrokenError
 
-    def __init__(self, missing: list[str]):
-        super().__init__(f"Spreadsheet is missing required columns: {', '.join(missing)}")
-        self.missing = missing
+
+class SheetSchemaBrokenError(StorageSchemaBrokenError):
+    """Raised when a required column (or the transactions tab) can't be found."""
 
 
 class SpreadsheetMissingError(Exception):

@@ -9,9 +9,16 @@ from constants.ai_models import GEMINI_FALLBACK_MODEL, GEMINI_MODEL_FOR_OCR
 from core.dependencies import get_storage_service, get_text_extraction_service
 from core.security import get_current_user
 from main import app
+from services.extraction import gemini_extractor
 from services.extraction.errors import ExtractionUnavailableError
 from services.extraction.gemini_extractor import GeminiExtractor
 from services.storage.abstract_storage_strategy import StorageStrategy
+
+
+@pytest.fixture(autouse=True)
+def _no_backoff(monkeypatch):
+    """The ~1s jittered wait before the fallback model is not worth sleeping through."""
+    monkeypatch.setattr(gemini_extractor, "_wait_before_fallback", lambda: None)
 
 
 def _extractor_raising(exc: Exception) -> GeminiExtractor:
@@ -35,12 +42,12 @@ async def test_server_error_becomes_retryable_extraction_error():
 
 async def test_falls_back_to_second_model_when_primary_is_busy():
     extractor = _extractor_raising(None)
-    ok = MagicMock(text='{"date": "2026-10-22", "amount": 18, "description": "garlic"}')
+    ok = MagicMock(text='{"entries": [{"date": "2026-10-22", "amount": 18, "description": "garlic"}]}')
     extractor.client.models.generate_content.side_effect = [_server_error(), ok]
 
-    item = await extractor.extract_from_text("garlic 18", "expense")
+    items = await extractor.extract_from_text("garlic 18", "expense")
 
-    assert item.amount == 18
+    assert [item.amount for item in items] == [18]
     models = [c.kwargs["model"] for c in extractor.client.models.generate_content.call_args_list]
     assert models == [GEMINI_MODEL_FOR_OCR, GEMINI_FALLBACK_MODEL]
 

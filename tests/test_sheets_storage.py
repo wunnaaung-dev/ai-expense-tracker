@@ -1,5 +1,7 @@
 from datetime import date
 
+import httpx
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -9,7 +11,7 @@ from constants.storage_status import (
     STATUS_READY,
     STATUS_SCHEMA_BROKEN,
 )
-from core.dependencies import get_sheets_provisioning_service, get_sheets_storage
+from core.dependencies import get_repairable_storage, get_sheets_provisioning_service
 from core.security import get_current_user
 from main import app
 from schemas.expense import EntryFilter, ExpenseData
@@ -21,7 +23,13 @@ from services.google_sheets.errors import (
 )
 from services.google_sheets.google_sheets_storage import GoogleSheetsStorage
 from services.google_sheets.schema import build_setup_requests, build_spreadsheet_body
-from services.storage.errors import RecordNotFoundError, StorageWriteError
+from services.storage.errors import (
+    RecordNotFoundError,
+    StorageRateLimitedError,
+    StorageReadError,
+    StorageWriteError,
+    StorageWriteUncertainError,
+)
 from tests.fake_google import FakeGoogle
 from tests.test_provisioning import FakeUser, StubProvisioning
 
@@ -271,7 +279,8 @@ async def test_delete_rechecks_with_an_exact_locate_id_at_sequence(storage, fake
     fake.get_grid_values = sort_after_locate
 
     sequence = []
-    locate, id_at = storage._locate, storage._id_at
+    rows = storage._rows  # locate and its re-check live on the RowManager
+    locate, id_at = rows.locate, rows.id_at
 
     async def spy_locate(record_id, column_map):
         sequence.append("locate")
@@ -281,7 +290,7 @@ async def test_delete_rechecks_with_an_exact_locate_id_at_sequence(storage, fake
         sequence.append("id_at")
         return await id_at(sheet_id, row_index, id_index)
 
-    storage._locate, storage._id_at = spy_locate, spy_id_at
+    rows.locate, rows.id_at = spy_locate, spy_id_at
 
     await storage.delete(a)
 
@@ -430,11 +439,72 @@ async def test_spreadsheet_gone_sets_missing(storage, fake, status_log, how):
     assert status_log.last == STATUS_MISSING
 
 
-async def test_api_error_on_append_is_storage_write_error(storage, fake):
+async def test_rejected_append_is_storage_write_error(storage, fake):
     await storage.resolve_columns()
-    fake.fail["batch_update"] = GoogleApiError(500, "backend error")
+    fake.fail["batch_update"] = GoogleApiError(409, "conflict")  # a 4xx: nothing was written
     with pytest.raises(StorageWriteError):
         await insert(storage, expense("lunch"))
+
+
+@pytest.mark.parametrize("error", [
+    GoogleApiError(500, "backend error"),
+    GoogleApiError(503, "unavailable"),
+    GoogleApiError(0, "ReadTimeout: timed out", "TRANSPORT_ERROR"),
+])
+async def test_append_with_no_clear_answer_may_have_landed(storage, fake, error):
+    await storage.resolve_columns()
+    fake.fail["batch_update"] = error
+    with pytest.raises(StorageWriteUncertainError):
+        await insert(storage, expense("lunch"))
+
+
+@pytest.mark.parametrize("error", [
+    GoogleApiError(500, "backend error"),
+    GoogleApiError(0, "ConnectError: refused", "TRANSPORT_ERROR"),
+])
+async def test_failed_read_is_storage_read_error(storage, fake, error):
+    await storage.resolve_columns()
+    fake.fail["get_grid_values"] = error
+    with pytest.raises(StorageReadError):
+        await storage.get_all(EntryFilter())
+
+
+@pytest.mark.parametrize("method, call", [
+    ("get_grid_values", lambda storage: storage.get_all(EntryFilter())),
+    ("batch_update", lambda storage: insert(storage, expense("lunch"))),
+])
+async def test_429_on_any_call_is_rate_limited_with_retry_after(storage, fake, method, call):
+    await storage.resolve_columns()
+    fake.fail[method] = GoogleApiError(429, "slow down", headers=httpx.Headers({"Retry-After": "7"}))
+    with pytest.raises(StorageRateLimitedError) as info:
+        await call(storage)
+    assert info.value.retry_after == 7.0
+
+
+async def test_403_rate_limit_reason_is_rate_limited_not_permission(storage, fake, status_log):
+    await storage.resolve_columns()
+    fake.fail["get_grid_values"] = GoogleApiError(403, "Quota exceeded for quota metric", "userRateLimitExceeded")
+    with pytest.raises(StorageRateLimitedError):
+        await storage.get_all(EntryFilter())
+    assert status_log.last != STATUS_NEEDS_PERMISSION
+
+
+async def test_full_drive_is_a_rejected_write_not_missing_permission(storage, fake, status_log):
+    # L7: the message has no "rate" in it, but this is still not the user's grant.
+    await storage.resolve_columns()
+    fake.fail["batch_update"] = GoogleApiError(403, "The user's Drive storage quota has been exceeded.",
+                                               "storageQuotaExceeded")
+    with pytest.raises(StorageWriteError):
+        await insert(storage, expense("lunch"))
+    assert status_log.last != STATUS_NEEDS_PERMISSION
+
+
+async def test_401_needs_permission(storage, fake, status_log):
+    await storage.resolve_columns()
+    fake.fail["get_grid_values"] = GoogleApiError(401, "Request had invalid authentication credentials.")
+    with pytest.raises(GooglePermissionError):
+        await storage.get_all(EntryFilter())
+    assert status_log.last == STATUS_NEEDS_PERMISSION
 
 
 async def test_disabled_api_is_not_treated_as_missing_permission(storage, fake, status_log, caplog):
@@ -469,7 +539,7 @@ class StubStorage:
 def client_with_storage():
     def make(storage_stub):
         app.dependency_overrides[get_current_user] = FakeUser
-        app.dependency_overrides[get_sheets_storage] = lambda: storage_stub
+        app.dependency_overrides[get_repairable_storage] = lambda: storage_stub
         app.dependency_overrides[get_sheets_provisioning_service] = lambda: StubProvisioning(STATUS_READY)
         return TestClient(app)
 
@@ -525,6 +595,51 @@ async def test_old_sheet_gets_amount_columns_and_new_dropdowns_on_write(storage,
     fake.only().other_requests.clear()
     await insert(storage, expense("bus", 20, currency="USD"))
     assert fake.only().other_requests == []  # the upgrade runs once
+
+
+async def test_sheet_from_the_previous_schema_is_upgraded_once(storage, fake):
+    # A sheet stamped with the old version still has its columns; only the
+    # dropdowns that changed since then (Source now allows "import") are stale.
+    spreadsheet = fake.only()
+    version = next(m for m in spreadsheet.metadata if m["key"] == "et_schema_version")
+    version["value"] = "1"
+    fake.only().other_requests.clear()
+
+    await insert(storage, expense("lunch", source="import"))
+
+    dropdowns = [
+        r["setDataValidation"]["rule"]["condition"]["values"]
+        for r in fake.only().other_requests
+        if "setDataValidation" in r
+    ]
+    source_dropdown = next(v for v in dropdowns if {"userEnteredValue": "text"} in v)
+    assert {"userEnteredValue": "import"} in source_dropdown
+    assert version["value"] == "2"  # stamped by the same batch_update
+
+    fake.only().other_requests.clear()
+    await insert(storage, expense("dinner", source="import"))
+    assert fake.only().other_requests == []  # the version check now stands down
+
+
+async def test_a_failed_schema_upgrade_does_not_block_the_write(storage, fake, monkeypatch):
+    version = next(m for m in fake.only().metadata if m["key"] == "et_schema_version")
+    version["value"] = "1"
+
+    original = fake.batch_update
+    calls = {"count": 0}
+
+    async def flaky(spreadsheet_id, requests):
+        calls["count"] += 1
+        if calls["count"] == 1:  # only the upgrade attempt fails
+            raise GoogleApiError(500, "backend error")
+        return await original(spreadsheet_id, requests)
+
+    monkeypatch.setattr(fake, "batch_update", flaky)
+
+    ids = await insert(storage, expense("lunch"))  # raises only if the upgrade leaked
+
+    assert ids
+    assert version["value"] == "1"  # unstamped: the next resolve tries again
 
 
 async def test_record_url_points_at_the_row(storage, fake):

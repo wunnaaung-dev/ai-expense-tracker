@@ -1,11 +1,19 @@
+import logging
+
+# uvicorn only configures its own loggers; without this, INFO logs from app
+# modules (cache hits/misses, entry service, ...) never reach the terminal.
+logging.basicConfig(level=logging.INFO)
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 from core.config import settings
-from core.errors import register_exception_handlers
-from routers import auth, dashboard, entries, export, expense, health, insights, storage
+
+from core.errors import internal_error_middleware, register_exception_handlers
+from routers import auth, dashboard, entries, export, expense, health, imports, insights, income, storage
 from routers import settings as settings_router
 
 app = FastAPI()
@@ -18,6 +26,8 @@ _cors_kwargs: dict = {
     "allow_origin_regex": settings.allowed_origin_regex or None,
 }
 
+# Added first so it sits inside CORS: an unhandled 500 still carries CORS headers.
+app.add_middleware(BaseHTTPMiddleware, dispatch=internal_error_middleware)
 app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
 app.add_middleware(
@@ -27,8 +37,13 @@ app.add_middleware(
 )
 
 app.include_router(health.router)
+
+# Alias so health checks work with or without the /api prefix.
+app.add_api_route("/health", health.health_check, methods=["GET"])
 app.include_router(expense.router)
+app.include_router(income.router)
 app.include_router(entries.router)
+app.include_router(imports.router)
 app.include_router(export.router)
 app.include_router(insights.router)
 app.include_router(dashboard.router)

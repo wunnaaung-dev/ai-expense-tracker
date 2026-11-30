@@ -123,3 +123,22 @@ async def test_missing_refresh_token_raises_permission_error(db):
     config = await _config(db, {"access_token": "stale", "expires_at": 0})
     with pytest.raises(GooglePermissionError):
         await get_google_access_token(db, config)
+
+
+def _raise_connect_error(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("refused", request=request)
+
+
+@pytest.mark.parametrize("handler", [
+    lambda r: httpx.Response(503, text="Service Unavailable"),  # Google's side, not JSON
+    lambda r: httpx.Response(500, json={"error": "internal_failure"}),
+    _raise_connect_error,
+])
+async def test_refresh_outage_is_a_storage_read_error(db, handler):
+    from services.storage.errors import StorageReadError
+
+    config = await _config(db, {"access_token": "stale", "expires_at": 0, "refresh_token": "r1"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(StorageReadError):
+            await get_google_access_token(db, config, http_client=client)
+    assert decrypt_credentials(config.encrypted_credentials)["access_token"] == "stale"  # nothing saved

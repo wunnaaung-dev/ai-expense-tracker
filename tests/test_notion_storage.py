@@ -7,11 +7,15 @@ from notion_client import APIResponseError
 from notion_client.errors import APIErrorCode
 
 from schemas.expense import EntryFilter
+from services.notion import notion_storage_service
 from services.notion.notion_storage_service import NotionStorageService
+from services.notion.property_config import parse_notion_page
 from services.storage.errors import RecordNotFoundError, StorageWriteError
+from tests.notion_fixtures import add_properties, ds_properties, schema, update_page, with_ids
 
 # Every property the database is expected to have, so no backfill runs by accident.
-PROPERTIES = {"Name": {}, "Amount": {}, "Date": {}, "Category": {}, "Currency": {}, "Type": {}}
+PROPERTIES = ds_properties()
+SCHEMA = schema()
 
 
 def not_found() -> APIResponseError:
@@ -22,14 +26,14 @@ def page(page_id, description="Lunch", amount=120, day=22, category="Food",
          currency="THB", entry_type="expense"):
     return {
         "id": page_id,
-        "properties": {
+        "properties": with_ids({
             "Name": {"title": [{"text": {"content": description}}]},
             "Amount": {"number": amount},
             "Date": {"date": {"start": date(2026, 10, day).isoformat()}},
             "Category": {"select": {"name": category}},
             "Currency": {"select": {"name": currency}},
             "Type": {"select": {"name": entry_type}},
-        },
+        }),
     }
 
 
@@ -48,7 +52,7 @@ class FakePages:
             raise not_found()
         self.updates.append((page_id, kwargs))
         if "properties" in kwargs:
-            self.store[page_id]["properties"].update(kwargs["properties"])
+            update_page(self.store[page_id]["properties"], kwargs["properties"])
         if kwargs.get("in_trash"):
             return self.store.pop(page_id)  # a trashed page disappears from every query
         return self.store[page_id]
@@ -66,7 +70,7 @@ class FakeDataSources:
 
     async def update(self, data_source_id, properties):
         self.updates.append(properties)
-        self.properties.update(properties)
+        add_properties(self.properties, properties)
 
     async def query(self, data_source_id, **body):
         self.queries.append(body)
@@ -78,9 +82,10 @@ class FakeDatabases:
         return {"data_sources": [{"id": "ds"}]}
 
 
-def notion_with(properties=PROPERTIES, pages=()):
+def notion_with(properties=None, pages=(), **kwargs):
     store = {p["id"]: p for p in pages}
-    service = NotionStorageService(token="t", database_id="db")
+    properties = dict(PROPERTIES if properties is None else properties)
+    service = NotionStorageService(token="t", database_id="db", **kwargs)
     service._data_source_id = "ds"
     service.client = SimpleNamespace(
         pages=FakePages(store),
@@ -119,9 +124,10 @@ async def test_update_sends_only_the_changed_properties():
 
     await service.update("p-1", {"amount": 150, "category": "Transportation"})
 
+    # Keyed by property id, so a renamed property still gets its value.
     assert service.client.pages.updates == [("p-1", {"properties": {
-        "Amount": {"number": 150},
-        "Category": {"select": {"name": "Transportation"}},
+        "a1": {"number": 150},
+        "c1": {"select": {"name": "Transportation"}},
     }})]
     assert service.client.data_sources.updates == []  # nothing was missing
 
@@ -134,7 +140,7 @@ async def test_update_rewrites_a_value_the_encoder_builds_from_the_merged_record
     await service.update("p-1", {"description": "Brunch"})
 
     assert service.client.pages.updates[0][1]["properties"] == {
-        "Name": {"title": [{"text": {"content": "Brunch"}}]}
+        "title": {"title": [{"text": {"content": "Brunch"}}]}
     }
 
 
@@ -152,13 +158,14 @@ async def test_update_with_nothing_sent_writes_nothing():
 
 
 async def test_update_backfills_missing_properties_first():
-    service = notion_with(properties={"Name": {}, "Amount": {}, "Date": {}, "Category": {}},
+    service = notion_with(properties=ds_properties("description", "amount", "date", "category"),
                           pages=[page("p-1")])
 
     await service.update("p-1", {"currency": "USD"})
 
     assert list(service.client.data_sources.updates[0]) == ["Currency", "Type"]
-    assert service.client.pages.updates[0][1]["properties"] == {"Currency": {"select": {"name": "USD"}}}
+    # Written under the id Notion gave the new property.
+    assert service.client.pages.updates[0][1]["properties"] == {"new-Currency": {"select": {"name": "USD"}}}
 
 
 async def test_update_reports_a_failed_write():
@@ -189,3 +196,300 @@ async def test_delete_is_not_found_for_an_unknown_page():
     with pytest.raises(RecordNotFoundError):
         await service.delete("nope")
     assert service.client.pages.updates == []
+
+
+# --- insert retries (429/502/503/504) ----------------------------------------------
+
+class CreatePages:
+    """FakePages that can also create, failing a scripted number of times first."""
+
+    def __init__(self, failures):
+        self.failures = failures  # remaining failures before the create succeeds
+        self.attempts = 0
+
+    async def create(self, parent, properties):
+        self.attempts += 1
+        if self.failures > 0:
+            self.failures -= 1
+            raise rate_limited()
+        return {"id": "page-1"}
+
+
+def rate_limited() -> APIResponseError:
+    return APIResponseError(APIErrorCode.RateLimited, 429, "rate limited", httpx.Headers(), "")
+
+
+def retry_service(failures: int) -> NotionStorageService:
+    service = NotionStorageService(token="t", database_id="db")
+    service._data_source_id = "ds"
+    service.client = SimpleNamespace(pages=CreatePages(failures))
+    return service
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    """Skip the real backoff; record what would have been slept instead."""
+    slept = []
+
+    async def pause(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(notion_storage_service, "_pause", pause)
+    return slept
+
+
+async def test_transient_error_is_retried_until_it_succeeds(no_sleep):
+    service = retry_service(failures=2)
+
+    result = await service._insert_one(expense_item(), SCHEMA)
+
+    assert result.status == "success"
+    assert service.client.pages.attempts == 3  # 2 failures + the success
+    assert len(no_sleep) == 2
+
+
+async def test_transient_error_gives_up_after_three_retries(no_sleep):
+    service = retry_service(failures=99)
+
+    result = await service._insert_one(expense_item(), SCHEMA)
+
+    assert result.status == "failed"
+    assert service.client.pages.attempts == 4  # the first try + 3 retries
+
+
+async def test_a_client_error_is_not_retried(no_sleep):
+    service = NotionStorageService(token="t", database_id="db")
+    service._data_source_id = "ds"
+
+    class BadPages:
+        attempts = 0
+
+        async def create(self, parent, properties):
+            self.attempts += 1
+            raise not_found()
+
+    service.client = SimpleNamespace(pages=BadPages())
+
+    result = await service._insert_one(expense_item(), SCHEMA)
+
+    assert result.status == "failed"
+    assert service.client.pages.attempts == 1
+    assert no_sleep == []
+
+
+def test_retry_delay_prefers_retry_after_and_caps_it():
+    headers = httpx.Headers({"Retry-After": "3"})
+    assert notion_storage_service._retry_delay(0, headers) == 3.0
+    assert notion_storage_service._retry_delay(0, httpx.Headers({"Retry-After": "999"})) == 10.0
+    assert notion_storage_service._retry_delay(0, httpx.Headers({"Retry-After": "nonsense"})) >= 0.5
+
+
+def test_retry_delay_backs_off_with_jitter():
+    delays = [notion_storage_service._retry_delay(0, None) for _ in range(20)]
+    assert all(0.5 <= delay < 0.75 for delay in delays)  # 0.5 * 2**0 + [0, 0.25)
+    second = notion_storage_service._retry_delay(1, None)
+    assert 1.0 <= second < 1.25
+
+
+def expense_item():
+    from schemas.expense import ExpenseData
+
+    return ExpenseData(date="2026-10-22", amount=120.0, description="Lunch", category="Food")
+
+
+# --- reading real Notion payloads (H1) ------------------------------------------------
+
+def text_segment(content, bold=False):
+    return {
+        "type": "text",
+        "text": {"content": content, "link": None},
+        "annotations": {"bold": bold, "italic": False, "code": False, "color": "default"},
+        "plain_text": content,
+        "href": None,
+    }
+
+
+def mention_segment(plain_text):
+    return {
+        "type": "mention",
+        "mention": {"type": "page", "page": {"id": "mentioned-page"}},
+        "annotations": {"bold": False, "italic": False, "code": False, "color": "default"},
+        "plain_text": plain_text,
+        "href": "https://www.notion.so/mentioned-page",
+    }
+
+
+def notion_page(page_id="p-real", **overrides):
+    """A page as the Notion API returns it: typed property objects with ids, plain_text on titles."""
+    properties = {
+        "Name": {"id": "title", "type": "title", "title": [text_segment("Lunch")]},
+        "Amount": {"id": "a1", "type": "number", "number": 120},
+        "Date": {"id": "d1", "type": "date", "date": {"start": "2026-11-30", "end": None, "time_zone": None}},
+        "Category": {"id": "c1", "type": "select", "select": {"id": "s1", "name": "Food", "color": "red"}},
+        "Currency": {"id": "c2", "type": "select", "select": {"id": "s2", "name": "MMK", "color": "blue"}},
+        "Type": {"id": "t1", "type": "select", "select": {"id": "s3", "name": "income", "color": "green"}},
+    }
+    for name, value in overrides.items():
+        if value is None:
+            properties.pop(name)
+        else:
+            properties[name] = {**properties[name], **value}
+    return {"object": "page", "id": page_id, "in_trash": False, "properties": properties}
+
+
+def test_parse_reads_a_normal_row():
+    record = parse_notion_page(notion_page(), SCHEMA)
+
+    assert (record.id, record.description, record.amount, record.date) == (
+        "p-real", "Lunch", 120, date(2026, 11, 30)
+    )
+    assert (record.category, record.currency, record.type) == ("Food", "MMK", "income")
+
+
+def test_parse_skips_a_page_with_an_empty_date(caplog):
+    assert parse_notion_page(notion_page(Date={"date": None}), SCHEMA) is None
+    assert "p-real" in caplog.text and "Date" in caplog.text
+
+
+def test_parse_skips_a_page_without_a_date_property():
+    assert parse_notion_page(notion_page(Date=None), SCHEMA) is None
+
+
+def test_parse_keeps_the_calendar_day_of_a_date_with_a_time():
+    when = {"start": "2026-11-30T10:00:00.000+07:00", "end": None, "time_zone": None}
+    assert parse_notion_page(notion_page(Date={"date": when}), SCHEMA).date == date(2026, 11, 30)
+
+
+def test_parse_skips_a_malformed_date():
+    assert parse_notion_page(notion_page(Date={"date": {"start": "30/11/2026"}}), SCHEMA) is None
+
+
+def test_parse_skips_a_page_with_an_empty_amount(caplog):
+    assert parse_notion_page(notion_page(Amount={"number": None}), SCHEMA) is None
+    assert "Amount" in caplog.text
+
+
+def test_parse_keeps_a_zero_amount():
+    assert parse_notion_page(notion_page(Amount={"number": 0}), SCHEMA).amount == 0.0
+
+
+def test_parse_defaults_an_empty_category_to_general():
+    assert parse_notion_page(notion_page(Category={"select": None}), SCHEMA).category == "General"
+
+
+def test_parse_reads_a_mention_only_title():
+    record = parse_notion_page(notion_page(Name={"title": [mention_segment("Grab ride")]}), SCHEMA)
+    assert record.description == "Grab ride"
+
+
+def test_parse_joins_every_title_segment_in_order():
+    segments = [text_segment("Dinner at "), text_segment("Sushi", bold=True), text_segment(" with "),
+                mention_segment("Team page")]
+    assert parse_notion_page(notion_page(Name={"title": segments}), SCHEMA).description == "Dinner at Sushi with Team page"
+
+
+def test_parse_reads_an_empty_title_as_empty():
+    assert parse_notion_page(notion_page(Name={"title": []}), SCHEMA).description == ""
+
+
+def test_parse_reads_a_segment_without_plain_text():
+    # The shape build_properties writes.
+    record = parse_notion_page(notion_page(Name={"title": [{"text": {"content": "Coffee"}}]}), SCHEMA)
+    assert record.description == "Coffee"
+
+
+async def test_get_all_skips_an_unreadable_page_and_keeps_the_rest(caplog):
+    service = notion_with(pages=[notion_page("good"), notion_page("broken", Date={"date": None})])
+
+    records = await service.get_all(EntryFilter())
+
+    assert [record.id for record in records] == ["good"]
+    assert "broken" in caplog.text
+
+
+async def test_get_one_and_update_report_an_unreadable_page_as_not_found():
+    service = notion_with(pages=[notion_page("broken", Amount={"number": None})])
+
+    with pytest.raises(RecordNotFoundError):
+        await service.get_one("broken")
+    with pytest.raises(RecordNotFoundError):
+        await service.update("broken", {"description": "Fixed"})
+    assert service.client.pages.updates == []
+
+
+# --- typed provider errors (H5) -------------------------------------------------------
+
+from notion_client.errors import RequestTimeoutError  # noqa: E402
+
+from services.storage.errors import (  # noqa: E402
+    StoragePermissionError,
+    StorageRateLimitedError,
+    StorageReadError,
+    StorageWriteUncertainError,
+)
+
+
+def api_error(code, status, headers=None):
+    return APIResponseError(code, status, "notion says no", httpx.Headers(headers or {}), "")
+
+
+def failing_query(service, exc):
+    async def query(data_source_id, **body):
+        raise exc
+    service.client.data_sources.query = query
+
+
+async def test_get_all_rate_limited_keeps_retry_after():
+    service = notion_with(pages=[page("p-1")])
+    failing_query(service, api_error(APIErrorCode.RateLimited, 429, {"Retry-After": "4"}))
+    with pytest.raises(StorageRateLimitedError) as info:
+        await service.get_all(EntryFilter())
+    assert info.value.retry_after == 4.0
+
+
+async def test_get_all_with_a_revoked_token_needs_notion_permission():
+    service = notion_with(pages=[page("p-1")])
+    failing_query(service, api_error(APIErrorCode.Unauthorized, 401))
+    with pytest.raises(StoragePermissionError) as info:
+        await service.get_all(EntryFilter())
+    assert info.value.provider == "notion"
+
+
+@pytest.mark.parametrize("exc", [
+    api_error(APIErrorCode.ServiceUnavailable, 503),
+    RequestTimeoutError(),
+    httpx.ConnectError("refused"),
+])
+async def test_get_all_outage_is_a_read_error(exc):
+    service = notion_with(pages=[page("p-1")])
+    failing_query(service, exc)
+    with pytest.raises(StorageReadError):
+        await service.get_all(EntryFilter())
+
+
+async def test_update_timeout_may_have_landed():
+    service = notion_with(pages=[page("p-1")])
+
+    async def timed_out(page_id, **kwargs):
+        raise RequestTimeoutError()
+    service.client.pages.update = timed_out
+
+    with pytest.raises(StorageWriteUncertainError):
+        await service.update("p-1", {"amount": 99})
+
+
+from schemas.expense import ExpenseData  # noqa: E402
+
+
+async def test_insert_drops_the_id_chosen_for_sheets():
+    # The services pick an id before every write (for pending claims); Notion pages have their own.
+    service = notion_with(pages=[])
+
+    async def create(parent, properties):
+        return {"id": "page-1"}
+    service.client.pages.create = create
+    item = ExpenseData(date=date(2026, 11, 12), amount=50, description="tea", category="Food", id="pre-chosen")
+
+    results = await service.insert_many([item])
+
+    assert results[0].status == "success" and results[0].data.id is None

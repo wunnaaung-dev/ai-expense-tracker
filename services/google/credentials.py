@@ -7,6 +7,7 @@ from core.config import settings
 from core.crypto import decrypt_credentials, encrypt_credentials
 from models.storage import UserStorageConfig
 from services.google.errors import GooglePermissionError
+from services.storage.errors import StorageReadError
 
 DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -65,17 +66,26 @@ async def get_google_access_token(
         "client_id": settings.google_client_id,
         "client_secret": settings.google_client_secret,
     }
-    if http_client is None:
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(TOKEN_URL, data=data)
-    else:
-        response = await http_client.post(TOKEN_URL, data=data)
+    try:
+        if http_client is None:
+            async with httpx.AsyncClient(timeout=20) as client:
+                response = await client.post(TOKEN_URL, data=data)
+        else:
+            response = await http_client.post(TOKEN_URL, data=data)
+    except httpx.TransportError as exc:  # timeouts included
+        raise StorageReadError(f"Google token refresh failed: {type(exc).__name__}") from exc
 
-    if response.status_code in (400, 401) and response.json().get("error") == "invalid_grant":
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if response.status_code in (400, 401) and body.get("error") == "invalid_grant":
         raise GooglePermissionError("Google refresh token was revoked or expired")
-    response.raise_for_status()
+    if response.is_error or "access_token" not in body:
+        # Google's side (5xx, an unreadable body): nothing was read or written, so the client retries.
+        raise StorageReadError(f"Google token refresh failed with status {response.status_code}")
 
-    credentials = merge_google_credentials(credentials, response.json())
+    credentials = merge_google_credentials(credentials, body)
     config.encrypted_credentials = encrypt_credentials(credentials)
     await db.commit()
     return credentials["access_token"]
