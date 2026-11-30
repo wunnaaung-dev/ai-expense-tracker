@@ -128,7 +128,7 @@ def storage(fake, schema_map=None):
 
 
 def a_page(page_id="p-1", names=None):
-    return {"id": page_id, "properties": with_ids({
+    return {"id": page_id, "parent": {"type": "data_source_id", "data_source_id": "ds"}, "properties": with_ids({
         "Name": {"title": [{"plain_text": "Lunch"}]},
         "Amount": {"number": 120},
         "Date": {"date": {"start": "2026-11-05"}},

@@ -22,10 +22,15 @@ def not_found() -> APIResponseError:
     return APIResponseError(APIErrorCode.ObjectNotFound, 404, "not found", httpx.Headers(), "")
 
 
+# A row of the database under test, as pages.retrieve reports its parent.
+PARENT = {"type": "data_source_id", "data_source_id": "ds", "database_id": "db"}
+
+
 def page(page_id, description="Lunch", amount=120, day=22, category="Food",
-         currency="THB", entry_type="expense"):
+         currency="THB", entry_type="expense", parent=PARENT):
     return {
         "id": page_id,
+        "parent": parent,
         "properties": with_ids({
             "Name": {"title": [{"text": {"content": description}}]},
             "Amount": {"number": amount},
@@ -198,6 +203,43 @@ async def test_delete_is_not_found_for_an_unknown_page():
     assert service.client.pages.updates == []
 
 
+# --- only this database's rows are records (M1) -------------------------------------
+
+@pytest.mark.parametrize("foreign", [
+    # The page the database sits in: trashing it would trash the database too.
+    page("parent-page", parent={"type": "page_id", "page_id": "root"}),
+    page("other-row", parent={"type": "data_source_id", "data_source_id": "other-ds", "database_id": "other"}),
+    page("old-other-row", parent={"type": "database_id", "database_id": "other"}),
+    page("workspace-page", parent={"type": "workspace", "workspace": True}),
+    {**page("trashed-row"), "in_trash": True},
+    page("no-parent", parent=None),
+], ids=lambda p: p["id"])
+async def test_a_page_outside_this_database_is_not_found(foreign):
+    service = notion_with(pages=[foreign])
+
+    with pytest.raises(RecordNotFoundError):
+        await service.get_one(foreign["id"])
+    with pytest.raises(RecordNotFoundError):
+        await service.update(foreign["id"], {"amount": 1})
+    with pytest.raises(RecordNotFoundError):
+        await service.delete(foreign["id"])
+    assert service.client.pages.updates == []
+
+
+@pytest.mark.parametrize("parent", [
+    PARENT,
+    {"type": "data_source_id", "data_source_id": "d-s", "database_id": "db"},  # dashes don't matter
+    {"type": "database_id", "database_id": "db"},  # the shape before data sources
+], ids=["data_source", "dashed", "database"])
+async def test_a_row_of_this_database_is_found_whatever_the_parent_shape(parent):
+    service = notion_with(pages=[page("p-1", parent=parent)])
+
+    await service.update("p-1", {"amount": 5})
+    await service.delete("p-1")
+
+    assert [update[0] for update in service.client.pages.updates] == ["p-1", "p-1"]
+
+
 # --- insert retries (429/502/503/504) ----------------------------------------------
 
 class CreatePages:
@@ -334,7 +376,7 @@ def notion_page(page_id="p-real", **overrides):
             properties.pop(name)
         else:
             properties[name] = {**properties[name], **value}
-    return {"object": "page", "id": page_id, "in_trash": False, "properties": properties}
+    return {"object": "page", "id": page_id, "parent": PARENT, "in_trash": False, "properties": properties}
 
 
 def test_parse_reads_a_normal_row():

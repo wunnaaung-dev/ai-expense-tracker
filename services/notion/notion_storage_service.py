@@ -147,6 +147,11 @@ def _format_database_id(database_id: str) -> str:
     return f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
 
 
+def _same_id(a: Any, b: Any) -> bool:
+    """Notion ids compared with or without dashes."""
+    return bool(a) and str(a).replace("-", "").lower() == str(b or "").replace("-", "").lower()
+
+
 def _summary_row(page: Dict[str, Any], schema: NotionSchema) -> SummaryRow:
     """A query result's raw Date/Amount/Type/Currency, read as stored (None where absent).
 
@@ -457,6 +462,15 @@ class NotionStorageService(StorageStrategy):
 
             return reduce_summary(rows, date_from, date_to)
 
+    async def _owns(self, page: Dict[str, Any]) -> bool:
+        """Whether the page is a row of this database (not its parent page, nor another database's row)."""
+        parent = page.get("parent") or {}
+        if parent.get("type") == "data_source_id":
+            return _same_id(parent.get("data_source_id"), await self._ensure_data_source_id())
+        if parent.get("type") == "database_id":
+            return _same_id(parent.get("database_id"), self.database_id)
+        return False
+
     async def get_one(self, record_id: str) -> ExpenseData:
         schema = await self._schema()
         async with self.semaphore:
@@ -466,6 +480,10 @@ class NotionStorageService(StorageStrategy):
                 if is_not_found_error(exc):
                     raise RecordNotFoundError(record_id) from exc
                 raise
+        # The integration can reach any page shared with it: only this database's rows
+        # are records, so a crafted id can never edit or trash the parent page.
+        if page.get("in_trash") or page.get("archived") or not await self._owns(page):
+            raise RecordNotFoundError(record_id)
         record = parse_notion_page(page, schema)
         if record is None:
             raise RecordNotFoundError(record_id)  # Date/Amount unreadable, as Sheets reports it
@@ -492,7 +510,8 @@ class NotionStorageService(StorageStrategy):
 
     async def delete(self, record_id: str) -> None:
         # Notion has no hard delete: a trashed page drops out of every query,
-        # so get_all stops returning it.
+        # so get_all stops returning it. get_one first: only a row of this database may be trashed.
+        await self.get_one(record_id)
         async with self.semaphore:
             try:
                 await self._call(self.client.pages.update(page_id=record_id, in_trash=True), writing=True)
