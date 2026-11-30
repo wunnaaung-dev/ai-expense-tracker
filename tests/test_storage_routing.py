@@ -92,3 +92,54 @@ def test_not_ready_maps_to_409_body():
 
     assert response.status_code == 409
     assert response.json() == {"code": "storage_not_ready", "status": "provisioning"}
+
+
+# --- disconnecting Notion (M3) ------------------------------------------------------
+
+from sqlalchemy import select  # noqa: E402
+
+from core.dependencies import get_storage_config_service  # noqa: E402
+from services.storage.errors import StorageIsDefaultError  # noqa: E402
+from services.storage.storage_config_service import StorageConfigService  # noqa: E402
+
+
+async def notion_row(db, user_id):
+    return (await db.execute(select(UserStorageConfig).where(
+        UserStorageConfig.user_id == user_id, UserStorageConfig.provider == "notion",
+    ))).scalar_one_or_none()
+
+
+async def test_notion_cannot_be_disconnected_while_it_is_the_default(db):
+    user = await make_user(db, "notion", STATUS_READY)
+
+    with pytest.raises(StorageIsDefaultError):
+        await StorageConfigService(db).disconnect_notion(user)
+
+    assert await notion_row(db, user.id) is not None  # nothing was removed
+
+
+async def test_notion_is_disconnected_when_sheets_is_the_default(db):
+    user = await make_user(db, "notion", STATUS_READY)
+    user.default_storage_provider = "google_sheets"
+    user.google_sub = "g"
+    await db.commit()
+
+    await StorageConfigService(db).disconnect_notion(user)
+
+    assert await notion_row(db, user.id) is None
+    assert user.default_storage_provider == "google_sheets"
+
+
+def test_disconnecting_the_default_maps_to_409_body():
+    class Refusing:
+        async def disconnect_notion(self, user):
+            raise StorageIsDefaultError("notion")
+
+    app.dependency_overrides[get_current_user] = lambda: object()
+    app.dependency_overrides[get_storage_config_service] = lambda: Refusing()
+    try:
+        response = TestClient(app).delete("/api/v1/storage/notion")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 409
+    assert response.json() == {"code": "storage_is_default", "provider": "notion"}

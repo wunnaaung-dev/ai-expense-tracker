@@ -16,7 +16,7 @@ from services.notion.notion_storage_service import (
     is_invalid_token_error,
     is_not_found_error,
 )
-from services.storage.errors import StorageNotReadyError, StoragePermissionError
+from services.storage.errors import StorageIsDefaultError, StorageNotReadyError, StoragePermissionError
 from services.storage.user_storage import NOTION_PROVIDER, get_notion_config, get_storage_config
 
 
@@ -97,8 +97,13 @@ class StorageConfigService:
             status=config.storage_status,
         )
 
-    async def disconnect_notion(self, user_id: int) -> None:
-        config = await get_notion_config(self.db, user_id)
+    async def disconnect_notion(self, user: User) -> None:
+        # Refused while Notion is the default: deleting the row would leave every
+        # entry/listing call answering storage_not_ready. Switching the default first
+        # (PUT /storage/default) is explicit, since records are never copied across.
+        if user.default_storage_provider == NOTION_PROVIDER:
+            raise StorageIsDefaultError(NOTION_PROVIDER)
+        config = await get_notion_config(self.db, user.id)
         if config:
             await self.db.delete(config)
             await self.db.commit()

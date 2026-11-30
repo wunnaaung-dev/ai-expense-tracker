@@ -20,6 +20,7 @@ from services.importer.errors import (
 )
 from services.storage.errors import (
     RecordNotFoundError,
+    StorageIsDefaultError,
     StorageNotReadyError,
     StoragePermissionError,
     StorageSchemaBrokenError,
@@ -62,6 +63,11 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(StorageNotReadyError)
     async def storage_not_ready(request: Request, exc: StorageNotReadyError):
         return _error(status.HTTP_409_CONFLICT, "storage_not_ready", status=exc.status)
+
+    @app.exception_handler(StorageIsDefaultError)
+    async def storage_is_default(request: Request, exc: StorageIsDefaultError):
+        # Nothing was disconnected; the frontend asks the user to switch the default first.
+        return _error(status.HTTP_409_CONFLICT, "storage_is_default", provider=exc.provider)
 
     @app.exception_handler(StorageSchemaBrokenError)
     async def schema_broken(request: Request, exc: StorageSchemaBrokenError):

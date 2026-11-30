@@ -123,7 +123,8 @@ async def disconnect_notion(
     current_user: User = Depends(get_current_user),
     service: StorageConfigService = Depends(get_storage_config_service),
 ):
-    await service.disconnect_notion(current_user.id)
+    # 409 storage_is_default while Notion is the default (core/errors.py).
+    await service.disconnect_notion(current_user)
 
 
 @router.get("/storage/status", response_model=StorageStatusResponse)

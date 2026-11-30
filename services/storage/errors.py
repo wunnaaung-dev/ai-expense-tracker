@@ -46,3 +46,11 @@ class StorageSchemaBrokenError(Exception):
     def __init__(self, missing: list[str]):
         super().__init__(f"Storage is missing required fields: {', '.join(missing)}")
         self.missing = missing
+
+
+class StorageIsDefaultError(Exception):
+    """The provider can't be disconnected while new entries go to it (409 storage_is_default)."""
+
+    def __init__(self, provider: str):
+        super().__init__(f"{provider} is the default storage; switch the default first")
+        self.provider = provider
