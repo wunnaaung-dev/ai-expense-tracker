@@ -324,16 +324,16 @@ class EntryService:
         return response
 
     async def save_many(self, entries: List[EntryCreate], storage: StorageStrategy) -> BatchSaveResponse:
-        """Write a batch, then log how long it took and how many Google calls it made."""
+        """Write a batch, then log how long it took and how many storage calls it made."""
         started = time.perf_counter()
         try:
             return await self._save_many(entries, storage)
         finally:
             # Logged even when the write fails — a slow failed save is worth seeing too.
             logger.info(
-                "save_many entries=%d google_calls=%d elapsed_ms=%d",
+                "save_many entries=%d storage_calls=%d elapsed_ms=%d",
                 len(entries),
-                getattr(storage, "google_call_count", 0),
+                storage.call_count,
                 int((time.perf_counter() - started) * 1000),
             )
 

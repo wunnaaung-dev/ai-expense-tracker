@@ -19,6 +19,7 @@ from core import dependencies
 from core.crypto import encrypt_credentials
 from core.db import get_db
 from core.dependencies import (
+    get_default_storage_config,
     get_auth_service,
     get_google_http_client,
     get_sheets_provisioning_service,
@@ -32,7 +33,8 @@ from models.users import User
 from schemas.expense import EntryCreate
 from services.google import google_api
 from services.google.google_api import REQUEST_TIMEOUT_SECONDS, GoogleApi
-from services.google_sheets.google_sheets_storage import GoogleSheetsStorage, clear_column_cache
+from services.google_sheets.column_manager import clear_column_cache
+from services.google_sheets.storage import GoogleSheetsStorage
 from services.google_sheets.schema import (
     FIELD_BY_NAME,
     META_FIELD_KEY,
@@ -249,7 +251,10 @@ async def test_every_wiring_site_receives_the_injected_client(db):
     client = httpx.AsyncClient()
 
     try:
-        storage = await get_storage_service(db=db, current_user=user, http_client=client)
+        storage = await get_storage_service(
+        db=db, current_user=user, http_client=client,
+        config=await get_default_storage_config(db=db, current_user=user),
+    )
         assert storage.api._http_client is client
 
         sheets = await get_sheets_storage(db=db, current_user=user, http_client=client)
@@ -284,10 +289,10 @@ def _save_many_lines(caplog) -> list[str]:
     ]
 
 
-async def test_save_many_logs_one_line_with_elapsed_and_google_calls(caplog):
+async def test_save_many_logs_one_line_with_elapsed_and_storage_calls(caplog):
     service, _, _ = entry_service(FakeExtractor(None))
     storage = RecordingStorage()
-    storage.google_call_count = 4  # what GoogleSheetsStorage reports via its property
+    storage.call_count = 4  # what GoogleSheetsStorage reports via its property
 
     with caplog.at_level("INFO", logger="services.entries.entry_service"):
         response = await service.save_many(_batch(), storage)
@@ -295,7 +300,7 @@ async def test_save_many_logs_one_line_with_elapsed_and_google_calls(caplog):
     assert [result.status for result in response.results] == ["success", "success"]
     lines = _save_many_lines(caplog)
     assert len(lines) == 1
-    assert lines[0].startswith("save_many entries=2 google_calls=4 elapsed_ms=")
+    assert lines[0].startswith("save_many entries=2 storage_calls=4 elapsed_ms=")
     elapsed = int(lines[0].split("elapsed_ms=")[1])
     assert elapsed >= 0
 
@@ -303,7 +308,7 @@ async def test_save_many_logs_one_line_with_elapsed_and_google_calls(caplog):
 async def test_save_many_still_logs_one_line_when_the_write_fails(caplog):
     service, _, _ = entry_service(FakeExtractor(None))
     storage = FailingStorage()
-    storage.google_call_count = 2
+    storage.call_count = 2
 
     with caplog.at_level("INFO", logger="services.entries.entry_service"):
         with pytest.raises(StorageWriteError):
@@ -311,17 +316,17 @@ async def test_save_many_still_logs_one_line_when_the_write_fails(caplog):
 
     lines = _save_many_lines(caplog)
     assert len(lines) == 1
-    assert lines[0].startswith("save_many entries=2 google_calls=2 elapsed_ms=")
+    assert lines[0].startswith("save_many entries=2 storage_calls=2 elapsed_ms=")
 
 
 # --- the counter the log reads ------------------------------------------------------
 
-def test_google_call_count_reads_the_api_counter():
+def test_call_count_reads_the_api_counter():
     storage = GoogleSheetsStorage(api=SimpleNamespace(call_count=5), spreadsheet_id=SPREADSHEET, user_id=1)
-    assert storage.google_call_count == 5
+    assert storage.call_count == 5
 
 
-def test_google_call_count_is_zero_without_a_counter():
+def test_call_count_is_zero_without_a_counter():
     # Test fakes stand in for GoogleApi without carrying the counter.
     storage = GoogleSheetsStorage(api=object(), spreadsheet_id=SPREADSHEET, user_id=1)
-    assert storage.google_call_count == 0
+    assert storage.call_count == 0

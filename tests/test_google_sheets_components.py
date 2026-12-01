@@ -2,17 +2,17 @@
 
 The end-to-end behaviour lives in test_sheets_storage / test_insights_summary;
 this file pins what the split made independently reachable — the column cache
-key and its invalidation, the rate-limit delay clamps, the row re-check, and the
-legacy `google_sheets_storage` import surface.
+key and its invalidation, the rate-limit delay clamps and the row re-check.
 """
 import httpx
 import pytest
 
 from schemas.expense import EntryFilter
 from services.google.errors import GoogleApiError
-from services.google_sheets import column_manager, google_sheets_storage, retry as sheets_retry
+from services.google_sheets import column_manager, retry as sheets_retry
 from services.google_sheets import row_manager
-from services.google_sheets.google_sheets_storage import GoogleSheetsStorage, clear_column_cache
+from services.google_sheets.column_manager import clear_column_cache
+from services.google_sheets.storage import GoogleSheetsStorage
 from services.google_sheets.layout import ColumnMap
 from services.google_sheets.schema import build_setup_requests, build_spreadsheet_body
 from services.storage.errors import RecordNotFoundError
@@ -173,43 +173,3 @@ async def test_locate_verified_rechecks_once_then_gives_up():
         await rows_for(api).locate_verified(RECORD_ID, COLUMNS)
 
     assert api.reads == 4  # locate + re-check, twice
-
-
-# --- backward-compatible imports --------------------------------------------------
-
-def test_legacy_module_reexports_the_implementation():
-    from services.google_sheets import storage as storage_module
-
-    assert google_sheets_storage.GoogleSheetsStorage is storage_module.GoogleSheetsStorage
-    assert google_sheets_storage.clear_column_cache is column_manager.clear_column_cache
-    assert google_sheets_storage.SUMMARY_FIELDS == storage_module.SUMMARY_FIELDS
-    assert google_sheets_storage.StatusCallback is storage_module.StatusCallback
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "SHEETS_EPOCH",
-        "_field_value",
-        "_parse_amount",
-        "_parse_date",
-        "_parse_row",
-        "_to_cell",
-        "_to_raw",
-        "_columns_on",
-        "_sheet_ids",
-        "_schema_version",
-        "_rate_limit_delay",
-        "_pause",
-        "_noop_status",
-        "ColumnMap",
-        "DATA_START",
-        "grid_range",
-        "MAX_RATE_LIMIT_DELAY",
-        "DEFAULT_RATE_LIMIT_DELAY",
-        "clear_column_cache",
-        "GoogleSheetsStorage",
-    ],
-)
-def test_every_old_import_path_still_resolves(name):
-    assert getattr(google_sheets_storage, name) is not None

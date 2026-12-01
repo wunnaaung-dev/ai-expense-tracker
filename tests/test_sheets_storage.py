@@ -16,12 +16,12 @@ from core.security import get_current_user
 from main import app
 from schemas.expense import EntryFilter, ExpenseData
 from services.google.errors import GoogleApiError, GooglePermissionError
-from services.google_sheets import google_sheets_storage
+from services.google_sheets import column_manager
 from services.google_sheets.errors import (
     SheetSchemaBrokenError,
     SpreadsheetMissingError,
 )
-from services.google_sheets.google_sheets_storage import GoogleSheetsStorage
+from services.google_sheets.storage import GoogleSheetsStorage
 from services.google_sheets.schema import build_setup_requests, build_spreadsheet_body
 from services.storage.errors import (
     RecordNotFoundError,
@@ -36,9 +36,9 @@ from tests.test_provisioning import FakeUser, StubProvisioning
 
 @pytest.fixture(autouse=True)
 def clear_column_cache():
-    google_sheets_storage.clear_column_cache()
+    column_manager.clear_column_cache()
     yield
-    google_sheets_storage.clear_column_cache()
+    column_manager.clear_column_cache()
 
 
 class StatusLog:

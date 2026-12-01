@@ -19,7 +19,7 @@ from schemas.storage import (
     StorageSwitchRequest,
     StorageSwitchResponse,
 )
-from services.google_sheets.google_sheets_storage import GoogleSheetsStorage
+from services.google_sheets.storage import GoogleSheetsStorage
 from services.google_sheets.provisioning import SheetsProvisioningService
 from services.notion.notion_storage_service import (
     NoSharedNotionPageError,

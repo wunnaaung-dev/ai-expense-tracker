@@ -15,9 +15,9 @@ from main import app
 from schemas.expense import ExpenseData
 from services.google.errors import GoogleApiError, GooglePermissionError
 from services.storage.errors import StoragePermissionError
-from services.google_sheets import google_sheets_storage
+from services.google_sheets import column_manager
 from services.google_sheets import retry as sheets_retry
-from services.google_sheets.google_sheets_storage import GoogleSheetsStorage
+from services.google_sheets.storage import GoogleSheetsStorage
 from services.google_sheets.schema import build_setup_requests, build_spreadsheet_body
 from services.insights.insights_service import InsightsService
 from services.insights.summary import (
@@ -232,9 +232,9 @@ async def test_default_get_summary_reads_the_range_and_reduces_it():
 
 @pytest.fixture(autouse=True)
 def clear_column_cache():
-    google_sheets_storage.clear_column_cache()
+    column_manager.clear_column_cache()
     yield
-    google_sheets_storage.clear_column_cache()
+    column_manager.clear_column_cache()
 
 
 @pytest.fixture

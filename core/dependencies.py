@@ -1,4 +1,4 @@
-from typing import Any, AsyncIterator, Dict, Union
+from typing import Any, AsyncIterator, Dict, Optional, Union
 
 import httpx
 from fastapi import Depends
@@ -25,7 +25,7 @@ from services.extraction.gemini_extractor import GeminiExtractor
 from services.google.credentials import get_google_access_token
 from services.google.errors import GooglePermissionError
 from services.google.google_api import REQUEST_TIMEOUT_SECONDS, GoogleApi
-from services.google_sheets.google_sheets_storage import GoogleSheetsStorage
+from services.google_sheets.storage import GoogleSheetsStorage
 from services.google_sheets.provisioning import SheetsProvisioningService
 from services.importer.abstract_mapping_strategy import ColumnMappingStrategy
 from services.importer.import_service import ImportService
@@ -105,14 +105,26 @@ def build_notion_storage(db: AsyncSession, config: UserStorageConfig) -> NotionS
     )
 
 
+async def get_default_storage_config(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Optional[UserStorageConfig]:
+    """The config row of the user's default provider, loaded once per request.
+
+    FastAPI caches a dependency per request, so the storage, its cache tag and
+    repair all share this one query.
+    """
+    return await get_storage_config(db, current_user.id, current_user.default_storage_provider)
+
+
 async def get_repairable_storage(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    config: Optional[UserStorageConfig] = Depends(get_default_storage_config),
     http_client: httpx.AsyncClient = Depends(get_google_http_client),
 ) -> Union[GoogleSheetsStorage, NotionStorageService]:
     """The default provider's storage regardless of schema state (used by repair)."""
     provider = current_user.default_storage_provider
-    config = await get_storage_config(db, current_user.id, provider)
     if config is None or not config.target_id:
         raise StorageNotReadyError(config.storage_status if config else STATUS_NONE)
     if provider == NOTION_PROVIDER:
@@ -155,11 +167,11 @@ def get_storage_config_service(
 async def get_storage_service(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    config: Optional[UserStorageConfig] = Depends(get_default_storage_config),
     http_client: httpx.AsyncClient = Depends(get_google_http_client),
 ) -> StorageStrategy:
     """The backend for the user's default provider, only once it's ready."""
     provider = current_user.default_storage_provider
-    config = await get_storage_config(db, current_user.id, provider)
     storage_status = config.storage_status if config else STATUS_NONE
     if config is None or storage_status != STATUS_READY or not config.target_id:
         raise StorageNotReadyError(storage_status)
@@ -172,17 +184,15 @@ async def get_storage_service(
 
 
 async def get_storage_tag(
-    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    config: Optional[UserStorageConfig] = Depends(get_default_storage_config),
 ) -> StorageTag:
     """(provider, target_id) the current default storage reads from; tags the cached records.
 
     `get_storage_service` is resolved before this and raises StorageNotReadyError when
     the row isn't ready, so a request never reaches its handler with a stale tag.
     """
-    provider = current_user.default_storage_provider
-    config = await get_storage_config(db, current_user.id, provider)
-    return (provider, config.target_id if config else "")
+    return (current_user.default_storage_provider, config.target_id if config else "")
 
 
 async def get_insights_service(

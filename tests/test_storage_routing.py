@@ -10,13 +10,13 @@ from constants.storage_status import (
     STATUS_SCHEMA_BROKEN,
 )
 from core.crypto import encrypt_credentials
-from core.dependencies import get_storage_service
+from core.dependencies import get_default_storage_config, get_storage_service
 from core.security import get_current_user
 from main import app
 from models.storage import UserStorageConfig
 from models.users import User
 from services.google.errors import GooglePermissionError
-from services.google_sheets.google_sheets_storage import GoogleSheetsStorage
+from services.google_sheets.storage import GoogleSheetsStorage
 from services.notion.notion_storage_service import NotionStorageService
 from services.storage.errors import StorageNotReadyError
 
@@ -45,14 +45,20 @@ async def make_user(db, provider, status=None, target_id="target-1", credentials
 
 async def test_ready_google_user_gets_sheets_storage(db):
     user = await make_user(db, "google_sheets", STATUS_READY)
-    storage = await get_storage_service(db=db, current_user=user, http_client=None)
+    storage = await get_storage_service(
+        db=db, current_user=user, http_client=None,
+        config=await get_default_storage_config(db=db, current_user=user),
+    )
     assert isinstance(storage, GoogleSheetsStorage)
     assert storage.spreadsheet_id == "target-1"
 
 
 async def test_ready_notion_user_gets_notion_storage(db):
     user = await make_user(db, "notion", STATUS_READY)
-    storage = await get_storage_service(db=db, current_user=user, http_client=None)
+    storage = await get_storage_service(
+        db=db, current_user=user, http_client=None,
+        config=await get_default_storage_config(db=db, current_user=user),
+    )
     assert isinstance(storage, NotionStorageService)
 
 
@@ -60,21 +66,30 @@ async def test_ready_notion_user_gets_notion_storage(db):
 async def test_not_ready_status_is_reported(db, status):
     user = await make_user(db, "google_sheets", status)
     with pytest.raises(StorageNotReadyError) as error:
-        await get_storage_service(db=db, current_user=user, http_client=None)
+        await get_storage_service(
+        db=db, current_user=user, http_client=None,
+        config=await get_default_storage_config(db=db, current_user=user),
+    )
     assert error.value.status == status
 
 
 async def test_no_storage_row_is_none(db):
     user = await make_user(db, "notion")
     with pytest.raises(StorageNotReadyError) as error:
-        await get_storage_service(db=db, current_user=user, http_client=None)
+        await get_storage_service(
+        db=db, current_user=user, http_client=None,
+        config=await get_default_storage_config(db=db, current_user=user),
+    )
     assert error.value.status == "none"
 
 
 async def test_revoked_google_grant_sets_needs_permission(db):
     user = await make_user(db, "google_sheets", STATUS_READY, credentials={"access_token": "x", "expires_at": 0})
     with pytest.raises(GooglePermissionError):
-        await get_storage_service(db=db, current_user=user, http_client=None)
+        await get_storage_service(
+        db=db, current_user=user, http_client=None,
+        config=await get_default_storage_config(db=db, current_user=user),
+    )
     config = await db.get(UserStorageConfig, 1)
     assert config.storage_status == STATUS_NEEDS_PERMISSION
 
@@ -143,3 +158,45 @@ def test_disconnecting_the_default_maps_to_409_body():
         app.dependency_overrides.clear()
     assert response.status_code == 409
     assert response.json() == {"code": "storage_is_default", "provider": "notion"}
+
+
+# --- one config query per request (S4) -------------------------------------------------
+
+from fastapi import Depends, FastAPI  # noqa: E402
+from sqlalchemy import event  # noqa: E402
+
+from core.db import get_db  # noqa: E402
+from core.dependencies import get_storage_tag  # noqa: E402
+
+
+async def test_storage_and_its_tag_share_one_config_query(session_factory):
+    async with session_factory() as setup_db:
+        user = await make_user(setup_db, "notion", status=STATUS_READY)
+
+    probe = FastAPI()
+
+    @probe.get("/probe")
+    async def route(storage=Depends(get_storage_service), tag=Depends(get_storage_tag)):
+        return {"tag": list(tag), "storage": type(storage).__name__}
+
+    async def db_override():
+        async with session_factory() as session:
+            yield session
+
+    probe.dependency_overrides[get_db] = db_override
+    probe.dependency_overrides[get_current_user] = lambda: user
+
+    statements = []
+    engine = session_factory.kw["bind"].sync_engine
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        response = TestClient(probe).get("/probe")
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert response.json() == {"tag": ["notion", "target-1"], "storage": "NotionStorageService"}
+    assert sum("FROM user_storage_config" in statement for statement in statements) == 1

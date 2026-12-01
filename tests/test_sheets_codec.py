@@ -1,7 +1,7 @@
 """Characterization tests for the Sheets codec/layout helpers.
 
 They pin today's behaviour (cell shapes, round trips, metadata reading) so the
-refactor of google_sheets_storage.py cannot change it silently.
+refactor of the Sheets storage cannot change it silently.
 """
 from datetime import date
 
@@ -9,14 +9,10 @@ import pytest
 
 from constants.currencies import DEFAULT_CURRENCY
 from schemas.expense import ExpenseData
-from services.google_sheets.google_sheets_storage import (
-    _columns_on,
-    _field_value,
-    _parse_row,
-    _sheet_ids,
-    _to_cell,
-    _to_raw,
-)
+from services.google_sheets.codec import _field_value, _to_cell, _to_raw
+from services.google_sheets.codec import parse_row as _parse_row
+from services.google_sheets.layout import columns_on as _columns_on
+from services.google_sheets.layout import sheet_ids as _sheet_ids
 from services.google_sheets.schema import (
     CURRENCY_AMOUNT_FIELDS,
     FIELDS,

@@ -6,6 +6,10 @@ from services.storage.errors import RecordNotFoundError
 from services.insights.summary import SummaryRow, SummaryTotals, reduce_summary
 
 class StorageStrategy(ABC):
+    # Round trips to the provider this instance made (save_many logs it); backends
+    # that count override it, everything else reports 0.
+    call_count: int = 0
+
     @abstractmethod
     async def insert_many(self, items: List[ExpenseData]) -> List[BatchResult]:
         ...

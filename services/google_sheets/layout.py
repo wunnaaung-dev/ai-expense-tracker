@@ -1,6 +1,6 @@
 """Where things live in the spreadsheet: the column map and the grid ranges.
 
-Columns are located only through Developer Metadata (see google_sheets_storage);
+Columns are located only through Developer Metadata (see storage.py);
 this module holds the pure data those lookups produce and the gridRange dicts
 the Sheets API is called with.
 """

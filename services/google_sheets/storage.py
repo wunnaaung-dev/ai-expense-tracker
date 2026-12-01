@@ -95,8 +95,8 @@ class GoogleSheetsStorage(StorageStrategy):
         self._rows = RowManager(api=api, spreadsheet_id=spreadsheet_id, call=self._call)
 
     @property
-    def google_call_count(self) -> int:
-        """Google round trips this storage has made — the save_many log's `google_calls`.
+    def call_count(self) -> int:
+        """Google round trips this storage has made — the save_many log's `storage_calls`.
 
         `getattr` because tests drive this storage with a stand-in api.
         """
