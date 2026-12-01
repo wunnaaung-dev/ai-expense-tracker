@@ -1,75 +1,100 @@
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from datetime import date
+from typing import Optional
 
-from core.dependencies import get_expense_upload_orchestrator, get_storage_service, get_text_expense_orchestrator, get_voice_expense_orchestrator
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from services.notion.notion_storage_service import NotionStorageService
-from services.storage.resilient_storage_service import ResilientStorageService
-from schemas.expense import BatchResult, ExpenseListResponse, TextExpenseRequest
+from core.dependencies import get_entry_service, get_storage_service, get_storage_tag
+from core.security import get_current_user
+from models.users import User
+from schemas.expense import Currency, EntryFilter, EntryPage, EntrySaveResponse, EntryType, EntryUpdate
+from services.entries.entry_service import EntryService
+from services.storage import record_cache
+from services.storage.abstract_storage_strategy import StorageStrategy
+from services.storage.filters import matches
+from services.storage.pagination import paginate
+from services.storage.record_cache import StorageTag
 
-from typing import List, Optional
+router = APIRouter(prefix="/api/v1", tags=["expense"], dependencies=[Depends(get_current_user)])
 
-from services.upload.expense_upload_orchestrator import ExpenseUploadOrchestrator
-from services.upload.text_expense_orchestrator import TextExpenseOrchestrator
-from services.upload.voice_expense_orchestrator import VoiceExpenseOrchestrator
 
-router = APIRouter(prefix="/api/v1")
+class _ListParams:
+    def __init__(
+        self,
+        page: int = Query(default=1, ge=1, description="1-based page number"),
+        page_size: int = Query(default=10, ge=1, le=100),
+        search: Optional[str] = Query(default=None, description="Substring of description or category"),
+        date_from: Optional[date] = Query(default=None, description="Inclusive"),
+        date_to: Optional[date] = Query(default=None, description="Inclusive"),
+        category: Optional[str] = Query(default=None),
+        currency: Optional[Currency] = Query(default=None),
+        refresh: bool = Query(default=False, description="Read storage again instead of the short-lived cache"),
+    ):
+        if date_from and date_to and date_from > date_to:
+            raise HTTPException(status_code=422, detail="date_from must be on or before date_to")
+        self.page = page
+        self.page_size = page_size
+        self.refresh = refresh
+        self.filters = EntryFilter(
+            search=search.strip() if search and search.strip() else None,
+            date_from=date_from,
+            date_to=date_to,
+            category=category.strip() if category and category.strip() else None,
+            currency=currency,
+        )
 
-MAX_FILES = 10
 
-@router.get("/expense", response_model=ExpenseListResponse)
+async def _list(
+    params: _ListParams,
+    storage: StorageStrategy,
+    current_user: User,
+    tag: StorageTag,
+    entry_type: EntryType,
+) -> EntryPage:
+    records, _ = await record_cache.get_records(
+        storage, current_user.id, tag, params.refresh
+    )
+    filters = params.filters.model_copy(update={"entry_type": entry_type})
+    # Both the comprehension and paginate allocate, so the cached list is never mutated.
+    filtered = [record for record in records if matches(record, filters)]
+    window = paginate(filtered, params.page, params.page_size)
+    # The router owns the API DTO: paginate itself knows nothing about EntryPage.
+    return EntryPage(
+        content=window.content,
+        page=window.page,
+        page_size=window.page_size,
+        total_elements=window.total_elements,
+        total_pages=window.total_pages,
+        first=window.first,
+        last=window.last,
+    )
+
+
+@router.get("/expense", response_model=EntryPage)
 async def get_all_expenses(
-    page_size: int = Query(default=10, ge=1, le=100),
-    start_cursor: Optional[str] = Query(default=None),
-    notion_service: ResilientStorageService = Depends(get_storage_service)
+    params: _ListParams = Depends(),
+    storage: StorageStrategy = Depends(get_storage_service),
+    current_user: User = Depends(get_current_user),
+    tag: StorageTag = Depends(get_storage_tag),
 ):
-    expenses, next_cursor = await notion_service.get_all(page_size, start_cursor)
-    return ExpenseListResponse(expenses=expenses, next_cursor=next_cursor)
+    return await _list(params, storage, current_user, tag, "expense")
 
-ALLOWED_AUDIO_TYPES = {"audio/webm", "audio/ogg", "audio/wav", "audio/mp4", "audio/mpeg", "audio/x-m4a"}
 
-@router.post("/expense/upload", response_model=list[BatchResult])
-async def upload_expense_slips(
-    files: list[UploadFile] = File(..., media_type="image/*"),
-    orchestrator: ExpenseUploadOrchestrator = Depends(get_expense_upload_orchestrator)
+@router.patch("/expense/{record_id}", response_model=EntrySaveResponse)
+async def update_expense(
+    record_id: str,
+    patch: EntryUpdate,
+    service: EntryService = Depends(get_entry_service),
+    storage: StorageStrategy = Depends(get_storage_service),
 ):
-    if len(files) > MAX_FILES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Please don't send more than {MAX_FILES} slips per request (received {len(files)})",
-        )
+    """Change only the fields sent; returns the entry as it now stands."""
+    return await service.update(record_id, patch, storage, "expense")
 
-    return await orchestrator.process(files)
-    
-@router.post("/expense/text", response_model=List[BatchResult])
-async def log_expense_from_text(
-    request: TextExpenseRequest,
-    orchestrator: TextExpenseOrchestrator = Depends(get_text_expense_orchestrator),
+
+@router.delete("/expense/{record_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_expense(
+    record_id: str,
+    service: EntryService = Depends(get_entry_service),
+    storage: StorageStrategy = Depends(get_storage_service),
 ):
-    return await orchestrator.process(request.text)
-
-
-@router.post("/expense/sync-backup")
-async def sync_backup(
-    storage: ResilientStorageService = Depends(get_storage_service)
-):
-    results = await storage.sync_backup()
-    return {
-        "synced_count": len([r for r in results if r.status == "success"]),
-        "failed_count": len([r for r in results if r.status == "failed"]),
-        "results": results
-    }
-    
-
-@router.post("/expense/voice", response_model=list[BatchResult])
-async def log_expense_from_voice(
-    file: UploadFile = File(...),
-    orchestrator: VoiceExpenseOrchestrator = Depends(get_voice_expense_orchestrator),
-):
-    if file.content_type not in ALLOWED_AUDIO_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported audio type: {file.content_type}",
-        )
-
-    audio_bytes = await file.read()
-    return await orchestrator.process(audio_bytes, file.content_type)
+    """Remove the expense from the user's Google Sheet or Notion database."""
+    await service.delete(record_id, storage, "expense")

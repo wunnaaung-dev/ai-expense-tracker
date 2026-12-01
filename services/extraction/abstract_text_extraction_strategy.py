@@ -1,9 +1,11 @@
 from abc import ABC, abstractmethod
-from schemas.expense import ExpenseData
+from typing import List
+
+from schemas.expense import ExpenseData, EntryType
 
 
 class TextExtractionStrategy(ABC):
     @abstractmethod
-    async def extract_from_text(self, text: str) -> list[ExpenseData]:
-        """Extract expense data from a text input."""
+    async def extract_from_text(self, text: str, entry_type: EntryType) -> List[ExpenseData]:
+        """Every entry the text describes, or [] if no amount was found."""
         raise NotImplementedError

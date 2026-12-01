@@ -1,11 +1,13 @@
 from abc import ABC, abstractmethod
-from ast import List
-from typing import List
-from schemas.expense import ExpenseData
+from typing import List, Tuple
+
+from schemas.expense import ExpenseData, EntryType
 
 
 class AudioExtractionStrategy(ABC):
     @abstractmethod
-    async def extract_from_audio(self, audio_bytes: bytes, mime_type: str) -> List[ExpenseData]:
-        """Extract expense data from a voice recording."""
+    async def extract_from_audio(
+        self, audio_bytes: bytes, mime_type: str, entry_type: EntryType
+    ) -> Tuple[List[ExpenseData], str]:
+        """Every entry the recording describes ([] if no amount was heard), plus the transcript."""
         raise NotImplementedError
