@@ -1,10 +1,11 @@
 from urllib.parse import urlencode
 
 from authlib.integrations.base_client import OAuthError
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from constants.currencies import currency_for_timezone
 from constants.storage_providers import GOOGLE_SHEETS_PROVIDER, NOTION_PROVIDER
 from core.config import settings
 from core.cookies import _cookie_kwargs, set_auth_cookie
@@ -52,6 +53,20 @@ ACCOUNT_EXISTS_OTHER_PROVIDER = "account_exists_other_provider"
 _GOOGLE_RECONSENT_FLAG = "google_reconsent_attempted"
 # Set by /{provider}/connect: the shared callback links the identity to this user instead of signing in.
 _LINK_INTENT = "link"
+# The device time zone sent to a login start; a callback that creates the user picks its currency from it.
+_SIGNUP_TZ = "signup_tz"
+
+# Optional IANA time zone from the browser (e.g. Asia/Yangon); only a new user's default_currency uses it.
+TzQuery = Query(None, max_length=64)
+
+
+def _remember_tz(request: Request, tz: str | None) -> None:
+    if tz:
+        request.session[_SIGNUP_TZ] = tz
+
+
+def _signup_currency(request: Request) -> str:
+    return currency_for_timezone(request.session.pop(_SIGNUP_TZ, None))
 
 
 def _start_link(request: Request, provider: str, user: User) -> None:
@@ -71,16 +86,18 @@ async def _linking_user(request: Request, db: AsyncSession, provider: str) -> tu
     return True, user if user.id == intent.get("user_id") else None
 
 
-async def _start_google_login(request: Request, reconsent: bool):
+async def _start_google_login(request: Request, reconsent: bool, tz: str | None = None):
     # A plain sign-in must never finish as a leftover connect.
     request.session.pop(_LINK_INTENT, None)
+    _remember_tz(request, tz)
     # Google only returns a refresh token on the consent screen.
     params = {"prompt": "consent"} if reconsent else {}
     return await oauth.google.authorize_redirect(request, settings.redirect_uri, **params)
 
 
-async def _start_notion_login(request: Request):
+async def _start_notion_login(request: Request, tz: str | None = None):
     request.session.pop(_LINK_INTENT, None)
+    _remember_tz(request, tz)
     return await oauth.notion.authorize_redirect(request, settings.notion_redirect_uri)
 
 
@@ -89,19 +106,19 @@ v1_router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
 @v1_router.get("/google/start")
-async def google_start(request: Request, reconsent: bool = False):
-    return await _start_google_login(request, reconsent)
+async def google_start(request: Request, reconsent: bool = False, tz: str | None = TzQuery):
+    return await _start_google_login(request, reconsent, tz)
 
 
 @v1_router.get("/notion/start")
-async def notion_start(request: Request):
-    return await _start_notion_login(request)
+async def notion_start(request: Request, tz: str | None = TzQuery):
+    return await _start_notion_login(request, tz)
 
 
 # Older alias of /api/v1/auth/google/start; the consent re-prompt below still goes through it.
 @router.get("/google/login")
-async def login(request: Request, reconsent: bool = False):
-    return await _start_google_login(request, reconsent)
+async def login(request: Request, reconsent: bool = False, tz: str | None = TzQuery):
+    return await _start_google_login(request, reconsent, tz)
 
 
 @router.get("/google/connect")
@@ -117,6 +134,7 @@ async def callback(
     auth_service: AuthService = Depends(get_auth_service),
     db: AsyncSession = Depends(get_db),
 ):
+    signup_currency = _signup_currency(request)
     is_link, link_user = await _linking_user(request, db, GOOGLE_SHEETS_PROVIDER)
     if is_link:
         return await _google_connect_callback(request, auth_service, link_user)
@@ -124,7 +142,7 @@ async def callback(
     reconsent_attempted = request.session.pop(_GOOGLE_RECONSENT_FLAG, False)
     try:
         token = await oauth.google.authorize_access_token(request)
-        result = await auth_service.login_with_google(token, client_info(request))
+        result = await auth_service.login_with_google(token, client_info(request), default_currency=signup_currency)
     except AccountExistsOtherProvider as exc:
         return _frontend_redirect(status=ACCOUNT_EXISTS_OTHER_PROVIDER, provider=exc.provider)
     except (OAuthError, GoogleLoginError):
@@ -168,8 +186,8 @@ async def _google_connect_callback(
 
 # Older alias of /api/v1/auth/notion/start
 @router.get("/notion/login")
-async def notion_login(request: Request):
-    return await _start_notion_login(request)
+async def notion_login(request: Request, tz: str | None = TzQuery):
+    return await _start_notion_login(request, tz)
 
 
 @router.get("/notion/connect")
@@ -185,6 +203,7 @@ async def notion_callback(
     auth_service: AuthService = Depends(get_auth_service),
     db: AsyncSession = Depends(get_db),
 ):
+    signup_currency = _signup_currency(request)
     is_link, link_user = await _linking_user(request, db, NOTION_PROVIDER)
     if is_link:
         if link_user is None:
@@ -198,7 +217,9 @@ async def notion_callback(
 
     try:
         token = await oauth.notion.authorize_access_token(request)
-        _, jwt_token = await auth_service.login_with_notion(token, client_info(request))
+        _, jwt_token = await auth_service.login_with_notion(
+            token, client_info(request), default_currency=signup_currency
+        )
     except AccountExistsOtherProvider as exc:
         return _frontend_redirect(status=ACCOUNT_EXISTS_OTHER_PROVIDER, provider=exc.provider)
     except OAuthError as exc:

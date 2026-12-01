@@ -12,6 +12,7 @@ from main import app
 from models.sessions import UserSession
 from models.storage import UserStorageConfig
 from models.users import User
+from constants.currencies import currency_for_timezone
 from services.auth.auth_service import AccountExistsOtherProvider, AuthService
 from tests.test_google_login import USERINFO, google_token
 from tests.test_notion_provisioning import notion_token
@@ -154,3 +155,76 @@ async def test_notion_callback_points_to_google_without_a_cookie(db, http):
 
     assert callback_query(response) == {"status": "account_exists_other_provider", "provider": "google"}
     assert "access_token" not in response.headers.get("set-cookie", "")
+
+
+# --- Sign-up currency from the device time zone ------------------------------------------
+
+@pytest.mark.parametrize(
+    "tz, currency",
+    [("Asia/Yangon", "MMK"), ("Asia/Rangoon", "MMK"), ("Asia/Bangkok", "THB"),
+     (None, "THB"), ("", "THB"), ("Europe/London", "THB")],
+)
+def test_currency_for_timezone(tz, currency):
+    assert currency_for_timezone(tz) == currency
+
+
+async def test_new_google_user_gets_the_signup_currency(db):
+    result = await AuthService(db).login_with_google(verified_google_token(), default_currency="MMK")
+    assert result.user.default_currency == "MMK"
+
+
+async def test_returning_google_user_keeps_their_currency(db):
+    await AuthService(db).login_with_google(verified_google_token())
+    again = await AuthService(db).login_with_google(verified_google_token(), default_currency="MMK")
+    assert again.user.default_currency == "THB"
+
+
+async def test_new_notion_user_gets_the_signup_currency(db):
+    user, _ = await AuthService(db).login_with_notion(notion_token_with_email(), default_currency="MMK")
+    assert user.default_currency == "MMK"
+
+
+async def test_returning_notion_user_keeps_their_currency(db):
+    await AuthService(db).login_with_notion(notion_token_with_email())
+    user, _ = await AuthService(db).login_with_notion(notion_token_with_email(), default_currency="MMK")
+    assert user.default_currency == "THB"
+
+
+async def only_user(db) -> User:
+    db.expire_all()
+    return (await db.execute(select(User))).scalar_one()
+
+
+@pytest.mark.parametrize("provider", ["google", "notion"])
+async def test_start_with_myanmar_tz_signs_up_in_mmk(db, http, provider):
+    http.get(f"/api/v1/auth/{provider}/start", params={"tz": "Asia/Yangon"})
+    http.get(f"/api/auth/{provider}/callback")
+    assert (await only_user(db)).default_currency == "MMK"
+
+
+@pytest.mark.parametrize("provider", ["google", "notion"])
+async def test_start_without_tz_signs_up_in_thb(db, http, provider):
+    http.get(f"/api/v1/auth/{provider}/start")
+    http.get(f"/api/auth/{provider}/callback")
+    assert (await only_user(db)).default_currency == "THB"
+
+
+async def test_old_login_route_takes_tz_too(db, http):
+    http.get("/api/auth/google/login", params={"tz": "Asia/Yangon"})
+    http.get("/api/auth/google/callback")
+    assert (await only_user(db)).default_currency == "MMK"
+
+
+async def test_tz_is_used_by_one_callback_only(db, http):
+    http.get("/api/v1/auth/google/start", params={"tz": "Asia/Yangon"})
+    http.get("/api/auth/google/callback")
+    await AuthService(db).delete_account(await only_user(db))
+
+    # The same browser signs up again without a new start: the hint is gone, so THB.
+    http.get("/api/auth/google/callback")
+    assert (await only_user(db)).default_currency == "THB"
+
+
+@pytest.mark.parametrize("path", ["/api/v1/auth/google/start", "/api/v1/auth/notion/start"])
+def test_overlong_tz_is_rejected(http, path):
+    assert http.get(path, params={"tz": "x" * 65}).status_code == 422

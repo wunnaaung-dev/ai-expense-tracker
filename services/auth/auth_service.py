@@ -7,6 +7,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from constants.currencies import DEFAULT_CURRENCY
 from constants.storage_providers import GOOGLE_SHEETS_PROVIDER, NOTION_PROVIDER
 from constants.storage_status import STATUS_FAILED, STATUS_NEEDS_PERMISSION
 from core.crypto import decrypt_credentials, encrypt_credentials
@@ -103,7 +104,7 @@ class AuthService:
         except Exception:
             logger.warning("Google token revoke failed for user %s", user_id, exc_info=True)
 
-    async def get_or_create_google_user(self, user_info: dict) -> User:
+    async def get_or_create_google_user(self, user_info: dict, default_currency: str = DEFAULT_CURRENCY) -> User:
         google_sub = user_info.get("sub")
         now = datetime.now(timezone.utc)
         user = await self._find_google_user(google_sub)
@@ -119,6 +120,7 @@ class AuthService:
                 name=user_info.get("name"),
                 avatar_url=user_info.get("picture"),
                 default_storage_provider=GOOGLE_SHEETS_PROVIDER,
+                default_currency=default_currency,
                 last_login_at=now,
             )
             try:
@@ -162,12 +164,15 @@ class AuthService:
         )
         return result.scalar_one_or_none()
 
-    async def login_with_google(self, token: dict, client: ClientInfo | None = None) -> GoogleLoginResult:
+    async def login_with_google(
+        self, token: dict, client: ClientInfo | None = None, default_currency: str = DEFAULT_CURRENCY
+    ) -> GoogleLoginResult:
+        """`default_currency` applies only when this login creates the user."""
         user_info = token.get("userinfo")
         if not user_info:
             raise GoogleLoginError("Google user info missing")
 
-        user = await self.get_or_create_google_user(user_info)
+        user = await self.get_or_create_google_user(user_info, default_currency)
         credentials = await self._upsert_google_credentials(user.id, token)
         jwt_token = await start_session(self.db, user.id, client)
 
@@ -221,14 +226,17 @@ class AuthService:
         await self.db.commit()
         return credentials
 
-    async def login_with_notion(self, token: dict, client: ClientInfo | None = None) -> tuple[User, str]:
+    async def login_with_notion(
+        self, token: dict, client: ClientInfo | None = None, default_currency: str = DEFAULT_CURRENCY
+    ) -> tuple[User, str]:
+        """`default_currency` applies only when this login creates the user."""
         owner = token.get("owner") or {}
         notion_user = owner.get("user") or {}
         notion_user_id = notion_user.get("id")
         if owner.get("type") != "user" or not notion_user_id:
             raise NotionLoginError("Notion login must be authorized by a user")
 
-        user = await self._upsert_notion_user(notion_user_id, notion_user)
+        user = await self._upsert_notion_user(notion_user_id, notion_user, default_currency)
         await self._upsert_notion_credentials(user.id, token)
         await self.db.commit()
         await self.db.refresh(user)
@@ -287,7 +295,9 @@ class AuthService:
             raise NotionLoginError("Notion login must be authorized by a user")
         return notion_user_id
 
-    async def _upsert_notion_user(self, notion_user_id: str, notion_user: dict) -> User:
+    async def _upsert_notion_user(
+        self, notion_user_id: str, notion_user: dict, default_currency: str = DEFAULT_CURRENCY
+    ) -> User:
         # Email is only present when the integration has the user-email capability.
         email = (notion_user.get("person") or {}).get("email")
         now = datetime.now(timezone.utc)
@@ -313,6 +323,7 @@ class AuthService:
             name=notion_user.get("name"),
             avatar_url=notion_user.get("avatar_url"),
             default_storage_provider=NOTION_PROVIDER,
+            default_currency=default_currency,
             last_login_at=now,
         )
         self.db.add(user)
