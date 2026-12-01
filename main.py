@@ -4,6 +4,13 @@ import logging
 # modules (cache hits/misses, entry service, ...) never reach the terminal.
 logging.basicConfig(level=logging.INFO)
 
+from contextlib import asynccontextmanager
+
+from core.redaction import install_redaction
+
+# Gemini errors can echo a key: every handler strips them (uvicorn's again at startup).
+install_redaction()
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
@@ -12,12 +19,30 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from core.body_limit import BodyLimitMiddleware
 from core.config import settings
+from core.db import AsyncSessionLocal
 
 from core.errors import internal_error_middleware, register_exception_handlers
-from routers import auth, dashboard, entries, export, expense, health, imports, insights, income, storage
+from routers import ai, auth, dashboard, entries, export, expense, health, imports, insights, income, storage
 from routers import settings as settings_router
+from services.extraction.ai_reads import reset_reservations
 
-app = FastAPI()
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # After uvicorn has set up its own handlers, so they get the filter too.
+    install_redaction()
+    try:
+        async with AsyncSessionLocal() as db:
+            await reset_reservations(db)
+    except Exception:
+        # A trial read stuck as reserved only costs that user one read; never block startup.
+        logger.exception("Could not reset leftover AI trial reservations")
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 _cors_kwargs: dict = {
     "allow_origins": settings.cors_origins,
@@ -52,6 +77,7 @@ app.include_router(insights.router)
 app.include_router(dashboard.router)
 app.include_router(storage.router)
 app.include_router(settings_router.router)
+app.include_router(ai.router)
 app.include_router(auth.router)
 app.include_router(auth.v1_router)
 

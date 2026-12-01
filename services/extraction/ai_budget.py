@@ -15,13 +15,14 @@ from services.extraction.errors import AiQuotaExceededError
 
 
 class AiBudget:
-    def __init__(self, db: AsyncSession, user_id: int, limit: int):
+    def __init__(self, db: AsyncSession, user_id: int, limit: int, lock: asyncio.Lock | None = None):
         self.db = db
         self.user_id = user_id
         self.limit = limit
         # extract_slips runs several Gemini calls at once, and one AsyncSession
-        # can't run two statements concurrently: count them one at a time.
-        self._lock = asyncio.Lock()
+        # can't run two statements concurrently: count them one at a time (the
+        # lock is shared with AiReads, which uses the same session).
+        self._lock = lock or asyncio.Lock()
 
     async def consume(self) -> None:
         """Count one Gemini call, or raise AiQuotaExceededError once today's cap is used up.

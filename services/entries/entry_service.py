@@ -29,6 +29,7 @@ from services.entries.errors import DuplicateEntryError
 from services.extraction.abstract_audio_extraction_strategy import AudioExtractionStrategy
 from services.extraction.abstract_image_extraction_strategy import ImageExtractionStrategy
 from services.extraction.abstract_text_extraction_strategy import TextExtractionStrategy
+from services.extraction.errors import TrialExhaustedError
 from services.storage.abstract_storage_strategy import StorageStrategy
 from services.storage.batch_writer import BatchItem, ClaimedBatchWriter, record_url_or_none
 from services.storage.errors import (
@@ -191,9 +192,14 @@ class EntryService:
             ),
             return_exceptions=True,
         )
+        # A photo past the user's free slip reads is reported per file; the others
+        # still draft. Only when no photo got a read does the request fail (402).
+        exhausted = [item for item in items if isinstance(item, TrialExhaustedError)]
         for outcome in items:
-            if isinstance(outcome, BaseException):
+            if isinstance(outcome, BaseException) and not isinstance(outcome, TrialExhaustedError):
                 raise outcome
+        if exhausted and len(exhausted) == len(items):
+            raise exhausted[0]
         # One line per request: where the wall time went. Sizes only — never bytes or content.
         logger.info(
             "extract_slips photos=%d dedup_ms=%d gather_ms=%d total_ms=%d",
@@ -205,7 +211,9 @@ class EntryService:
 
         drafts: List[EntryDraft] = []
         for (index, slip_hash, _, _, filename), item in zip(to_extract, items):
-            if item is None:
+            if isinstance(item, TrialExhaustedError):
+                statuses[index] = FileExtractResult(filename=filename, status="trial_exhausted")
+            elif item is None:
                 statuses[index] = FileExtractResult(filename=filename, status="unreadable")
             else:
                 statuses[index] = FileExtractResult(filename=filename, status="draft")

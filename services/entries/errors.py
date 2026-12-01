@@ -17,3 +17,11 @@ class TextTooLongError(Exception):
     def __init__(self, limit: int):
         super().__init__(f"text is longer than {limit} characters")
         self.max = limit
+
+
+class AudioTooLongError(Exception):
+    """A voice recording is longer than its limit, or its length wasn't sent (422 audio_too_long)."""
+
+    def __init__(self, max_seconds: int):
+        super().__init__(f"recording is longer than {max_seconds} seconds")
+        self.max_seconds = max_seconds

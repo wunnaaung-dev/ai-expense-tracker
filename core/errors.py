@@ -4,9 +4,26 @@ import math
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
-from services.entries.errors import DuplicateEntryError, FileTooLargeError, TextTooLongError
+from services.entries.errors import (
+    AudioTooLongError,
+    DuplicateEntryError,
+    FileTooLargeError,
+    TextTooLongError,
+)
 from core.rate_limit import TooManyRequestsError
-from services.extraction.errors import AiQuotaExceededError, ExtractionUnavailableError
+from core.redaction import redact
+from services.extraction.errors import (
+    AiKeyCheckUnavailableError,
+    AiKeyFormatError,
+    AiKeyInvalidError,
+    AiKeyRateLimitedError,
+    AiKeyRejectedError,
+    AiQuotaExceededError,
+    ConsentRequiredError,
+    ExtractionUnavailableError,
+    TrialExhaustedError,
+    TrialPausedError,
+)
 from services.google_sheets.errors import (
     SpreadsheetMissingError,
 )
@@ -48,7 +65,8 @@ def register_exception_handlers(app: FastAPI) -> None:
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "extraction_unavailable",
             retryable=exc.retryable,
-            message=str(exc),
+            # Gemini errors can echo the request URL, key included.
+            message=redact(str(exc)),
         )
 
     @app.exception_handler(TooManyRequestsError)
@@ -66,6 +84,50 @@ def register_exception_handlers(app: FastAPI) -> None:
             status.HTTP_429_TOO_MANY_REQUESTS, "ai_quota_exceeded",
             limit=exc.limit, resets_at=exc.resets_at.isoformat(),
         )
+
+    # --- AI reads: free trial and the user's own Gemini key ---------------------------
+
+    @app.exception_handler(TrialExhaustedError)
+    async def trial_exhausted(request: Request, exc: TrialExhaustedError):
+        # No free reads of this kind and no own key: the frontend shows the key gate.
+        return _error(
+            status.HTTP_402_PAYMENT_REQUIRED, "trial_exhausted",
+            kind=exc.kind, remaining=exc.remaining,
+        )
+
+    @app.exception_handler(TrialPausedError)
+    async def trial_paused(request: Request, exc: TrialPausedError):
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "trial_paused")
+
+    @app.exception_handler(AiKeyInvalidError)
+    async def user_key_invalid(request: Request, exc: AiKeyInvalidError):
+        # Never falls back to the trial; the user replaces or removes the key.
+        return _error(status.HTTP_409_CONFLICT, "user_key_invalid")
+
+    @app.exception_handler(AiKeyRateLimitedError)
+    async def user_key_rate_limited(request: Request, exc: AiKeyRateLimitedError):
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else {}
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"code": "user_key_rate_limited", "retry_after": exc.retry_after},
+            headers=headers,
+        )
+
+    @app.exception_handler(ConsentRequiredError)
+    async def consent_required(request: Request, exc: ConsentRequiredError):
+        return _error(status.HTTP_422_UNPROCESSABLE_ENTITY, "consent_required")
+
+    @app.exception_handler(AiKeyFormatError)
+    async def invalid_key_format(request: Request, exc: AiKeyFormatError):
+        return _error(status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid_key_format")
+
+    @app.exception_handler(AiKeyRejectedError)
+    async def key_rejected(request: Request, exc: AiKeyRejectedError):
+        return _error(status.HTTP_422_UNPROCESSABLE_ENTITY, "key_rejected")
+
+    @app.exception_handler(AiKeyCheckUnavailableError)
+    async def key_check_unavailable(request: Request, exc: AiKeyCheckUnavailableError):
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "key_check_unavailable")
 
     @app.exception_handler(StorageWriteError)
     async def storage_write_failed(request: Request, exc: StorageWriteError):
@@ -87,6 +149,12 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(TextTooLongError)
     async def text_too_long(request: Request, exc: TextTooLongError):
         return _error(status.HTTP_422_UNPROCESSABLE_ENTITY, "text_too_long", max=exc.max)
+
+    @app.exception_handler(AudioTooLongError)
+    async def audio_too_long(request: Request, exc: AudioTooLongError):
+        return _error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "audio_too_long", max_seconds=exc.max_seconds
+        )
 
     @app.exception_handler(StorageNotReadyError)
     async def storage_not_ready(request: Request, exc: StorageNotReadyError):

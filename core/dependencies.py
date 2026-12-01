@@ -21,6 +21,8 @@ from services.extraction.abstract_audio_extraction_strategy import AudioExtracti
 from services.extraction.abstract_image_extraction_strategy import ImageExtractionStrategy
 from services.extraction.abstract_text_extraction_strategy import TextExtractionStrategy
 from services.extraction.ai_budget import AiBudget
+from services.extraction.ai_key_service import AiKeyService
+from services.extraction.ai_reads import AiReads
 from services.extraction.gemini_extractor import GeminiExtractor
 from services.google.credentials import get_google_access_token
 from services.google.errors import GooglePermissionError
@@ -225,8 +227,19 @@ def get_gemini_extractor(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> GeminiExtractor:
-    """One extractor per request (FastAPI caches it), counting calls against the daily cap."""
-    return GeminiExtractor(budget=AiBudget(db, current_user.id, settings.ai_daily_call_limit))
+    """One extractor per request (FastAPI caches it), counting calls against the daily cap
+    and picking each read's key (own key or a free trial read)."""
+    reads = AiReads(db, current_user.id)
+    # One lock for both: they run statements on the request's one session.
+    budget = AiBudget(db, current_user.id, settings.ai_daily_call_limit, lock=reads.lock)
+    return GeminiExtractor(budget=budget, reads=reads)
+
+def get_ai_key_service(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    http_client: httpx.AsyncClient = Depends(get_google_http_client),
+) -> AiKeyService:
+    return AiKeyService(db, current_user.id, AiReads(db, current_user.id), http_client)
 
 def get_image_extraction_service(
     extractor: GeminiExtractor = Depends(get_gemini_extractor),

@@ -707,7 +707,7 @@ def test_extract_voice_rejects_a_second_file(client):
     http, _, _ = client
     response = http.post(
         "/api/v1/entries/extract",
-        data={"type": "expense", "mode": "voice"},
+        data={"type": "expense", "mode": "voice", "duration_seconds": "5"},
         files=[
             ("file", ("a.webm", b"a", "audio/webm")),
             ("file", ("b.webm", b"b", "audio/webm")),
@@ -902,7 +902,7 @@ def test_extract_voice_rejects_a_recording_over_the_size_limit(client):
     oversize = b"x" * (10 * 1024 * 1024 + 1)
     response = http.post(
         "/api/v1/entries/extract",
-        data={"type": "expense", "mode": "voice"},
+        data={"type": "expense", "mode": "voice", "duration_seconds": "5"},
         files={"file": ("long.webm", oversize, "audio/webm")},
     )
     assert response.status_code == 413
@@ -916,21 +916,35 @@ def test_extract_voice_accepts_a_recording_at_the_size_limit(client):
     http, _, extractor = client
     response = http.post(
         "/api/v1/entries/extract",
-        data={"type": "expense", "mode": "voice"},
+        data={"type": "expense", "mode": "voice", "duration_seconds": "5"},
         files={"file": ("v.webm", b"x" * (10 * 1024 * 1024), "audio/webm")},
     )
     assert response.status_code == 200
     assert extractor.calls == [("voice", "expense")]
 
 
-def test_extract_text_rejects_text_over_2000_characters(client):
+def test_extract_text_rejects_text_over_1000_characters(client):
     http, _, extractor = client
     form = {"type": "expense", "mode": "text"}
-    response = http.post("/api/v1/entries/extract", data={**form, "text": "ก" * 2001})
+    response = http.post("/api/v1/entries/extract", data={**form, "text": "ก" * 1001})
     assert response.status_code == 422
-    assert response.json() == {"code": "text_too_long", "max": 2000}
+    assert response.json() == {"code": "text_too_long", "max": 1000}
     assert extractor.calls == []
-    assert http.post("/api/v1/entries/extract", data={**form, "text": "ก" * 2000}).status_code == 200
+    assert http.post("/api/v1/entries/extract", data={**form, "text": "ก" * 1000}).status_code == 200
+
+
+@pytest.mark.parametrize("duration", [None, "61"])
+def test_extract_voice_rejects_a_recording_over_60_seconds_or_of_unknown_length(client, duration):
+    http, _, extractor = client
+    data = {"type": "expense", "mode": "voice"}
+    if duration is not None:
+        data["duration_seconds"] = duration
+    response = http.post(
+        "/api/v1/entries/extract", data=data, files={"file": ("v.webm", b"x", "audio/webm")}
+    )
+    assert response.status_code == 422
+    assert response.json() == {"code": "audio_too_long", "max_seconds": 60}
+    assert extractor.calls == []
 
 
 def test_batch_save_accepts_at_most_50_entries(client):

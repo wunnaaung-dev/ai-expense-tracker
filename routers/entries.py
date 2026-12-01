@@ -15,7 +15,7 @@ from schemas.expense import (
     ExtractResponse,
 )
 from services.entries.entry_service import EntryService
-from services.entries.errors import FileTooLargeError, TextTooLongError
+from services.entries.errors import AudioTooLongError, FileTooLargeError, TextTooLongError
 from services.storage.abstract_storage_strategy import StorageStrategy
 
 router = APIRouter(prefix="/api/v1", tags=["entries"], dependencies=[Depends(get_current_user)])
@@ -28,7 +28,10 @@ MAX_SLIP_FILES = 10
 # extractor ever sees it. A length check on the bytes — no image library.
 MAX_SLIP_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_VOICE_BYTES = 10 * 1024 * 1024  # 10 MB
-MAX_TEXT_CHARS = 2000
+# Caps that keep one read cheap on the free-trial key. The recording length is
+# the client's `duration_seconds`: the server doesn't decode audio.
+MAX_VOICE_SECONDS = 60
+MAX_TEXT_CHARS = 1000
 
 
 async def _read_capped(upload: UploadFile, limit: int, name: str) -> bytes:
@@ -85,6 +88,8 @@ async def extract_entry(
     content_type = upload.content_type or ""
     if content_type not in ALLOWED_AUDIO_TYPES:
         raise HTTPException(status_code=400, detail=f"Unsupported audio type: {content_type}")
+    if duration_seconds is None or duration_seconds > MAX_VOICE_SECONDS:
+        raise AudioTooLongError(MAX_VOICE_SECONDS)
 
     data = await _read_capped(upload, MAX_VOICE_BYTES, "voice")
     return await service.extract_voice(type, data, content_type, duration_seconds)

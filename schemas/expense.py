@@ -91,7 +91,8 @@ class FileExtractResult(BaseModel):
     client knows which one was a duplicate or unreadable while the others drafted.
     """
     filename: str
-    status: Literal["draft", "duplicate", "unreadable"]
+    # trial_exhausted: no free slip read was left for this photo (and no own key).
+    status: Literal["draft", "duplicate", "unreadable", "trial_exhausted"]
 
 
 class ExtractResponse(BaseModel):

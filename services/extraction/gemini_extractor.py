@@ -2,8 +2,10 @@ import asyncio
 import json
 import logging
 import random
+import re
 import threading
 import time
+from contextlib import asynccontextmanager
 from datetime import date
 from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional
@@ -27,7 +29,9 @@ from services.extraction.abstract_audio_extraction_strategy import AudioExtracti
 from services.extraction.abstract_image_extraction_strategy import ImageExtractionStrategy
 from services.extraction.abstract_text_extraction_strategy import TextExtractionStrategy
 from services.extraction.ai_budget import AiBudget
+from services.extraction.ai_reads import AiReads, ReadLease, ResolvedKey
 from services.extraction.errors import ExtractionUnavailableError
+from services.extraction.image_resize import shrink_image
 from services.importer.abstract_mapping_strategy import ColumnMappingStrategy
 from services.importer.prompts import (
     classify_categories_prompt,
@@ -290,6 +294,32 @@ def _error_message(exc: Exception) -> str:
     return getattr(exc, "message", None) or str(exc)
 
 
+def _error_details(exc: Exception) -> list:
+    """The google.rpc details list of an APIError body (ErrorInfo, RetryInfo, ...)."""
+    body = getattr(exc, "details", None)
+    error = body.get("error", body) if isinstance(body, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    return [item for item in details if isinstance(item, dict)] if isinstance(details, list) else []
+
+
+def _error_reason(exc: Exception) -> Optional[str]:
+    """ErrorInfo.reason (e.g. API_KEY_INVALID) when Google gave one, else the status."""
+    for item in _error_details(exc):
+        if isinstance(item.get("reason"), str):
+            return item["reason"]
+    status = getattr(exc, "status", None)
+    return status if isinstance(status, str) else None
+
+
+def _error_retry_after(exc: Exception) -> Optional[int]:
+    """Seconds from RetryInfo.retryDelay ("17s"), when Google said how long to wait."""
+    for item in _error_details(exc):
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)s", str(item.get("retryDelay", "")))
+        if match:
+            return max(1, round(float(match.group(1))))
+    return None
+
+
 def _wait_before_fallback() -> None:
     """~1s with jitter before the fallback model.
 
@@ -334,19 +364,24 @@ class GeminiExtractor(
 ):
     # Counts every Gemini call against the user's daily cap; None = uncapped.
     budget: Optional[AiBudget] = None
+    # Picks the key per read (the user's own, or a trial read); None = the app key, uncounted.
+    reads: Optional[AiReads] = None
 
-    def __init__(self, budget: Optional[AiBudget] = None):
+    def __init__(self, budget: Optional[AiBudget] = None, reads: Optional[AiReads] = None):
         self.client = _shared_client()
         self.budget = budget
+        self.reads = reads
 
-    def _generate(self, contents, schema):
+    def _generate(self, contents, schema, client=None):
+        """`client` is a one-off client on the user's own key; None = the shared app-key client."""
+        client = client or self.client
         kind, input_bytes, mime = _call_kind(contents)
         models = (GEMINI_MODEL_FOR_OCR, GEMINI_FALLBACK_MODEL)
         for i, model in enumerate(models):
             level = thinking_level_for(model, settings.gemini_thinking_level)
             started = time.perf_counter()
             try:
-                response = self.client.models.generate_content(
+                response = client.models.generate_content(
                     model=model,
                     contents=contents,
                     config=_config_for(level, schema),
@@ -361,7 +396,13 @@ class GeminiExtractor(
                 if retryable and i < len(models) - 1:
                     _wait_before_fallback()
                     continue
-                raise ExtractionUnavailableError(_error_message(exc), retryable=retryable) from exc
+                raise ExtractionUnavailableError(
+                    _error_message(exc),
+                    retryable=retryable,
+                    status_code=code,
+                    reason=_error_reason(exc),
+                    retry_after=_error_retry_after(exc),
+                ) from exc
             except Exception:
                 # One line per attempt for anything else (transport, safety); no retry change.
                 _log_attempt(kind, model, level, input_bytes, mime, started, "error")
@@ -399,12 +440,45 @@ class GeminiExtractor(
             )
             return response
 
-    async def _generate_async(self, contents, schema):
+    async def _generate_async(self, contents, schema, key: Optional[ResolvedKey] = None):
         """_generate off the event loop: the client call blocks, and extract_slips
         runs several of them at once (asyncio.to_thread hands each to a worker)."""
         if self.budget is not None:
             await self.budget.consume()
-        return await asyncio.to_thread(self._generate, contents, schema)
+        if key is None or key.source != "user":
+            return await asyncio.to_thread(self._generate, contents, schema)
+        # The user's key gets its own client for this one call; the key is never cached.
+        client = genai.Client(
+            api_key=key.api_key,
+            http_options=genai_types.HttpOptions(timeout=GEMINI_HTTP_TIMEOUT_MS),
+        )
+        try:
+            return await asyncio.to_thread(self._generate, contents, schema, client)
+        finally:
+            client.close()
+
+    @asynccontextmanager
+    async def _read(self, kind: str):
+        """One counted read (AiReads.read), or None when this extractor has no AiReads."""
+        if self.reads is None:
+            yield None
+            return
+        async with self.reads.read(kind) as lease:
+            yield lease
+
+    async def _generate_read(self, lease: Optional[ReadLease], contents, schema):
+        return await self._generate_async(contents, schema, lease.key if lease else None)
+
+    async def _generate_for_import(self, contents, schema):
+        """Import preview: the user's key if they saved one, else the app key; never a trial read."""
+        if self.reads is None:
+            return await self._generate_async(contents, schema)
+        key = await self.reads.resolve_for_import()
+        try:
+            return await self._generate_async(contents, schema, key)
+        except ExtractionUnavailableError as exc:
+            await self.reads.user_key_failed(key, exc)
+            raise
 
     @staticmethod
     def _parse_json(text: str):
@@ -415,7 +489,15 @@ class GeminiExtractor(
             raise ExtractionUnavailableError(f"AI returned malformed JSON: {e}", retryable=True) from e
 
     async def extract(self, image_bytes: bytes, mime_type: str, entry_type: EntryType) -> Optional[ExpenseData]:
-        response = await self._generate_async(
+        image_bytes, mime_type = await asyncio.to_thread(shrink_image, image_bytes, mime_type)
+        async with self._read("slip") as lease:
+            entry = await self._extract_image(lease, image_bytes, mime_type, entry_type)
+            _settle(lease, entry is not None)
+            return entry
+
+    async def _extract_image(self, lease, image_bytes, mime_type, entry_type) -> Optional[ExpenseData]:
+        response = await self._generate_read(
+            lease,
             [
                 {"inline_data": {"mime_type": mime_type, "data": image_bytes}},
                 image_prompt(entry_type),
@@ -430,15 +512,25 @@ class GeminiExtractor(
         return _entry(raw)
 
     async def extract_from_text(self, text: str, entry_type: EntryType) -> List[ExpenseData]:
-        response = await self._generate_async([text, text_prompt(entry_type)], text_schema(entry_type))
-        if response.text is None:
-            return []
-        return _entries(self._parse_json(response.text))
+        async with self._read("text") as lease:
+            response = await self._generate_read(
+                lease, [text, text_prompt(entry_type)], text_schema(entry_type)
+            )
+            entries = [] if response.text is None else _entries(self._parse_json(response.text))
+            _settle(lease, bool(entries))
+            return entries
 
     async def extract_from_audio(
         self, audio_bytes: bytes, mime_type: str, entry_type: EntryType
     ) -> tuple[List[ExpenseData], str]:
-        response = await self._generate_async(
+        async with self._read("voice") as lease:
+            entries, transcript = await self._extract_audio(lease, audio_bytes, mime_type, entry_type)
+            _settle(lease, bool(entries))
+            return entries, transcript
+
+    async def _extract_audio(self, lease, audio_bytes, mime_type, entry_type) -> tuple[List[ExpenseData], str]:
+        response = await self._generate_read(
+            lease,
             [audio_prompt(entry_type), {"inline_data": {"mime_type": mime_type, "data": audio_bytes}}],
             audio_schema(entry_type),
         )
@@ -468,7 +560,7 @@ class GeminiExtractor(
         """
         if not missing or not headers:
             return {}
-        response = await self._generate_async(
+        response = await self._generate_for_import(
             [suggest_columns_prompt(headers, samples, missing)],
             suggest_schema(headers, missing),
         )
@@ -490,7 +582,7 @@ class GeminiExtractor(
         """Raw value -> category; the response schema restricts it to the allowed list."""
         if not values:
             return {}
-        response = await self._generate_async(
+        response = await self._generate_for_import(
             [classify_categories_prompt(values, entry_type)],
             classify_schema(entry_type),
         )
@@ -507,6 +599,12 @@ class GeminiExtractor(
             and isinstance(pair.get("value"), str)
             and isinstance(pair.get("category"), str)
         }
+
+
+def _settle(lease: Optional[ReadLease], usable: bool) -> None:
+    """Only a usable answer (an amount found) uses up a trial read."""
+    if lease is not None:
+        lease.usable = usable
 
 
 def _entry(raw: dict) -> Optional[ExpenseData]:
