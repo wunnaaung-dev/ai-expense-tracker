@@ -29,6 +29,11 @@ from services.importer.mapping import field_for_header
 
 # Data rows after the header the file may contain (413 import_too_many_rows).
 MAX_IMPORT_ROWS = 1000
+# Lines read at all, empty ones included: a sheet padded with blank rows stops
+# here instead of being walked to the end (413 import_too_many_rows too).
+MAX_SCANNED_ROWS = 10_000
+# Columns read per row; anything to the right is ignored.
+MAX_COLUMNS = 50
 # Header detection only scans this many non-empty rows.
 HEADER_SCAN_ROWS = 10
 # A synonym header needs at least this many matches to count as a header.
@@ -146,7 +151,10 @@ def _read_xlsx(data: bytes, mapping: ImportMapping) -> Tuple[List[str], str, Lis
                 f"Sheet {mapping.sheet!r} is not in the file (has: {', '.join(sheets)})"
             )
         worksheet = workbook[mapping.sheet] if mapping.sheet else workbook.worksheets[0]
-        rows = _collect(worksheet.iter_rows(values_only=True), mapping)
+        # The stored dimension is the file's claim, not the data: a forged
+        # A1:XFD1048576 would pad every row to 16384 cells. Read what is there.
+        worksheet.reset_dimensions()
+        rows = _collect(worksheet.iter_rows(values_only=True, max_col=MAX_COLUMNS), mapping)
         return sheets, worksheet.title, rows
     finally:
         workbook.close()
@@ -157,12 +165,15 @@ def _collect(lines: Any, mapping: ImportMapping) -> List[SheetRow]:
 
     The header sits within the first 10 non-empty rows (auto) or at the given
     line (explicit), so once we hold `bound + MAX_IMPORT_ROWS` non-empty rows
-    the data section alone must exceed the limit.
+    the data section alone must exceed the limit. Empty lines count towards
+    `MAX_SCANNED_ROWS`, and only the first `MAX_COLUMNS` cells are kept.
     """
     bound = mapping.header_row if mapping.header_row is not None else HEADER_SCAN_ROWS
     rows: List[SheetRow] = []
     for number, values in enumerate(lines, start=1):
-        cells = [_clean(value) for value in values]
+        if number > MAX_SCANNED_ROWS:
+            raise ImportTooManyRowsError(MAX_SCANNED_ROWS)
+        cells = [_clean(value) for value in values[:MAX_COLUMNS]]
         if not any(cell is not None for cell in cells):
             continue
         rows.append(SheetRow(number, cells))

@@ -30,7 +30,13 @@ from services.importer.mapping import (
     match_category,
     resolve_type,
 )
-from services.importer.parser import MAX_IMPORT_ROWS, extension_of, parse_file
+from services.importer.parser import (
+    MAX_COLUMNS,
+    MAX_IMPORT_ROWS,
+    MAX_SCANNED_ROWS,
+    extension_of,
+    parse_file,
+)
 from services.importer.rows import column_decimal, detect_date_order, parse_amount
 from services.storage import record_cache
 from services.storage.abstract_storage_strategy import StorageStrategy
@@ -757,6 +763,65 @@ def test_the_row_limit_counts_data_rows_only():
             ImportMapping(),
         )
     assert excinfo.value.max == MAX_IMPORT_ROWS
+
+
+def test_columns_past_the_cap_are_ignored():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Date", "Amount", "Description"])
+    sheet.append(["05/11/2025", "100", "Lunch"])
+    sheet.cell(row=1, column=60, value="Note")
+    sheet.cell(row=2, column=60, value="far right")
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+
+    parsed = parse_file(buffer.getvalue(), "wide.xlsx", ImportMapping())
+    assert parsed.width == 3  # column 60 never read, so nothing past Description
+    assert [header.name for header in parsed.headers] == ["Date", "Amount", "Description"]
+
+    wide_csv = csv_text(("Date", "Amount", "Description") + ("",) * 56 + ("Note",),
+                        ("05/11/2025", "100", "Lunch") + ("",) * 56 + ("far right",))
+    assert parse_file(wide_csv, "wide.csv", ImportMapping()).width == 3
+    assert MAX_COLUMNS == 50
+
+
+def test_blank_lines_count_towards_the_scan_limit(client):
+    http, service, _ = client
+    content = b"Date,Amount\n" + b"\n" * MAX_SCANNED_ROWS + b"05/11/2025,100\n"
+    response = preview(http, content)
+    assert response.status_code == 413
+    assert response.json() == {"code": "import_too_many_rows", "max": MAX_SCANNED_ROWS}
+    assert service.mapping_strategy.suggest_calls == []
+
+
+def test_an_xlsx_with_a_far_away_row_stops_at_the_scan_limit():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Date", "Amount", "Description"])
+    sheet.cell(row=MAX_SCANNED_ROWS + 2, column=1, value="05/11/2025")
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    with pytest.raises(ImportTooManyRowsError) as excinfo:
+        parse_file(buffer.getvalue(), "gap.xlsx", ImportMapping())
+    assert excinfo.value.max == MAX_SCANNED_ROWS
+
+
+def test_preview_parses_the_file_off_the_event_loop(client, monkeypatch):
+    import services.importer.import_service as import_service_module
+
+    calls = []
+    real_to_thread = import_service_module.asyncio.to_thread
+
+    async def spy(func, *args, **kwargs):
+        calls.append(func)
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(import_service_module.asyncio, "to_thread", spy)
+    http, _, _ = client
+    response = preview(http, VALID_CSV)
+    assert response.status_code == 200
+    assert response.json()["summary"]["total"] == 2
+    assert parse_file in calls
 
 
 def test_extension_of_lowercases_the_upload_name():

@@ -4,6 +4,7 @@ The preview is stateless — every call re-reads the uploaded bytes — and the
 commit writes one reviewed chunk of at most `MAX_COMMIT_ROWS` rows, so the
 frontend drives its own progress bar and no job queue is involved.
 """
+import asyncio
 import logging
 import uuid
 from typing import Callable, Dict, List, Optional, Set, Tuple
@@ -86,7 +87,8 @@ class ImportService:
         show missing-column errors) and a failed category classification falls
         back to General with a warning — neither turns into a 5xx.
         """
-        parsed = parse_file(data, file_name, mapping)
+        # openpyxl and csv are CPU-bound: off the event loop, so other requests keep running.
+        parsed = await asyncio.to_thread(parse_file, data, file_name, mapping)
         columns, sources, ai_missing = map_columns(parsed.headers, mapping)
 
         # The AI runs first so a date column it discovers still gets its order detected.
