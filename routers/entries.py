@@ -14,6 +14,7 @@ from schemas.expense import (
     ExtractResponse,
 )
 from services.entries.entry_service import EntryService
+from services.entries.errors import FileTooLargeError, TextTooLongError
 from services.storage.abstract_storage_strategy import StorageStrategy
 
 router = APIRouter(prefix="/api/v1", tags=["entries"], dependencies=[Depends(get_current_user)])
@@ -25,6 +26,16 @@ MAX_SLIP_FILES = 10
 # Photos arrive as-is from the browser; reject an oversize one before the
 # extractor ever sees it. A length check on the bytes — no image library.
 MAX_SLIP_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MB
+MAX_VOICE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_TEXT_CHARS = 2000
+
+
+async def _read_capped(upload: UploadFile, limit: int, name: str) -> bytes:
+    """The upload's bytes, or 413 file_too_large; reads at most limit + 1."""
+    data = await upload.read(limit + 1)
+    if len(data) > limit:
+        raise FileTooLargeError(limit, upload.filename or name)
+    return data
 
 
 @router.post("/entries/extract", response_model=ExtractResponse)
@@ -44,6 +55,8 @@ async def extract_entry(
     if mode == "text":
         if not text or not text.strip():
             raise HTTPException(status_code=400, detail="text is required for mode=text")
+        if len(text) > MAX_TEXT_CHARS:
+            raise TextTooLongError(MAX_TEXT_CHARS)
         return await service.extract_text(type, text)
 
     if not file:
@@ -59,15 +72,7 @@ async def extract_entry(
             content_type = upload.content_type or ""
             if not content_type.startswith("image/"):
                 raise HTTPException(status_code=400, detail=f"Unsupported image type: {content_type}")
-            data = await upload.read()
-            if len(data) > MAX_SLIP_IMAGE_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail=(
-                        f"Image too large: {upload.filename or 'slip'} is over the "
-                        f"{MAX_SLIP_IMAGE_BYTES // (1024 * 1024)} MB limit"
-                    ),
-                )
+            data = await _read_capped(upload, MAX_SLIP_IMAGE_BYTES, "slip")
             images.append((data, content_type, upload.filename or "slip"))
         return await service.extract_slips(type, images)
 
@@ -78,7 +83,8 @@ async def extract_entry(
     if content_type not in ALLOWED_AUDIO_TYPES:
         raise HTTPException(status_code=400, detail=f"Unsupported audio type: {content_type}")
 
-    return await service.extract_voice(type, await upload.read(), content_type, duration_seconds)
+    data = await _read_capped(upload, MAX_VOICE_BYTES, "voice")
+    return await service.extract_voice(type, data, content_type, duration_seconds)
 
 
 @router.post("/entries", response_model=EntrySaveResponse, status_code=status.HTTP_201_CREATED)

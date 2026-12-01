@@ -4,7 +4,7 @@ import math
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
-from services.entries.errors import DuplicateEntryError
+from services.entries.errors import DuplicateEntryError, FileTooLargeError, TextTooLongError
 from services.extraction.errors import ExtractionUnavailableError
 from services.google_sheets.errors import (
     SpreadsheetMissingError,
@@ -59,6 +59,17 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def duplicate_entry(request: Request, exc: DuplicateEntryError):
         # The slip was saved since extract (e.g. from another tab); nothing was written.
         return _error(status.HTTP_409_CONFLICT, "duplicate_entry")
+
+    @app.exception_handler(FileTooLargeError)
+    async def file_too_large(request: Request, exc: FileTooLargeError):
+        return _error(
+            status.HTTP_413_CONTENT_TOO_LARGE, "file_too_large",
+            max_bytes=exc.max_bytes, filename=exc.filename,
+        )
+
+    @app.exception_handler(TextTooLongError)
+    async def text_too_long(request: Request, exc: TextTooLongError):
+        return _error(status.HTTP_422_UNPROCESSABLE_ENTITY, "text_too_long", max=exc.max)
 
     @app.exception_handler(StorageNotReadyError)
     async def storage_not_ready(request: Request, exc: StorageNotReadyError):

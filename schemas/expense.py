@@ -15,6 +15,11 @@ Currency = Literal["THB", "MMK", "USD"]
 DefaultSource = Literal["detected", "default"]
 PaymentChannel = Literal["Cash", "Bank"]
 
+# Notion's limit for one rich_text segment, so a description always fits in one.
+MAX_DESCRIPTION_CHARS = 2000
+# Drafts saved in one /entries/batch call (an extract yields far fewer).
+MAX_BATCH_ENTRIES = 50
+
 # A class-body field named `date` shadows the `date` type inside its own annotation,
 # so `date: date = None` in `EntryUpdate` collapses the annotation to NoneType and
 # rejects every real value ("Input should be None"). Annotate through this alias instead.
@@ -109,7 +114,7 @@ class EntryCreate(BaseModel):
     currency: Currency
     date: date
     category: str
-    description: str = ""
+    description: str = Field(default="", max_length=MAX_DESCRIPTION_CHARS)
     payment_channel: PaymentChannel
     source: ExpenseSource
     slip_hash: Optional[str] = None
@@ -149,7 +154,7 @@ class EntryBatchCreate(BaseModel):
     rest of the batch still lands. The same hash twice in one payload is a
     client bug — it would fail against itself — so it is refused up front.
     """
-    entries: List[EntryCreate] = Field(min_length=1)
+    entries: List[EntryCreate] = Field(min_length=1, max_length=MAX_BATCH_ENTRIES)
 
     @model_validator(mode="after")
     def _unique_slip_hashes(self) -> "EntryBatchCreate":
@@ -190,7 +195,7 @@ class EntryUpdate(BaseModel):
 
     date: EntryDate = None
     amount: float = None
-    description: str = None
+    description: str = Field(default=None, max_length=MAX_DESCRIPTION_CHARS)
     category: str = None
     payment_channel: PaymentChannel = None
     currency: Currency = None

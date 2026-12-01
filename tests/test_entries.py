@@ -685,7 +685,9 @@ def test_extract_slip_rejects_an_image_over_the_size_limit(client):
         ],
     )
     assert response.status_code == 413
-    assert "2 MB limit" in response.json()["detail"]
+    assert response.json() == {
+        "code": "file_too_large", "max_bytes": 2 * 1024 * 1024, "filename": "big.png",
+    }
     assert extractor.calls == []  # rejected before any extraction
 
 
@@ -890,3 +892,63 @@ async def test_claim_many_and_release_many_are_one_statement_each(db):
     assert statements.count("INSERT") == 1
     assert statements.count("DELETE") == 1
     assert await dedup.exists_many(["a", "b", "c", "d", "e"]) == {"a", "b"}
+
+
+# --- input limits (M6) ----------------------------------------------------------------
+
+
+def test_extract_voice_rejects_a_recording_over_the_size_limit(client):
+    http, _, extractor = client
+    oversize = b"x" * (10 * 1024 * 1024 + 1)
+    response = http.post(
+        "/api/v1/entries/extract",
+        data={"type": "expense", "mode": "voice"},
+        files={"file": ("long.webm", oversize, "audio/webm")},
+    )
+    assert response.status_code == 413
+    assert response.json() == {
+        "code": "file_too_large", "max_bytes": 10 * 1024 * 1024, "filename": "long.webm",
+    }
+    assert extractor.calls == []
+
+
+def test_extract_voice_accepts_a_recording_at_the_size_limit(client):
+    http, _, extractor = client
+    response = http.post(
+        "/api/v1/entries/extract",
+        data={"type": "expense", "mode": "voice"},
+        files={"file": ("v.webm", b"x" * (10 * 1024 * 1024), "audio/webm")},
+    )
+    assert response.status_code == 200
+    assert extractor.calls == [("voice", "expense")]
+
+
+def test_extract_text_rejects_text_over_2000_characters(client):
+    http, _, extractor = client
+    form = {"type": "expense", "mode": "text"}
+    response = http.post("/api/v1/entries/extract", data={**form, "text": "ก" * 2001})
+    assert response.status_code == 422
+    assert response.json() == {"code": "text_too_long", "max": 2000}
+    assert extractor.calls == []
+    assert http.post("/api/v1/entries/extract", data={**form, "text": "ก" * 2000}).status_code == 200
+
+
+def test_batch_save_accepts_at_most_50_entries(client):
+    http, storage, _ = client
+    entry = {"type": "expense", "amount": 100, "currency": "THB", "date": "2026-10-22",
+             "category": "Food", "payment_channel": "Cash", "source": "text"}
+    response = http.post("/api/v1/entries/batch", json={"entries": [entry] * 51})
+    assert response.status_code == 422
+    assert storage.saved == []
+    assert http.post("/api/v1/entries/batch", json={"entries": [entry] * 50}).status_code == 201
+
+
+def test_description_is_capped_at_2000_characters_on_save_and_patch(client):
+    http, _, _ = client
+    entry = {"type": "expense", "amount": 100, "currency": "THB", "date": "2026-10-22",
+             "category": "Food", "payment_channel": "Cash", "source": "text"}
+    assert http.post("/api/v1/entries", json={**entry, "description": "a" * 2001}).status_code == 422
+    record_id = _create(http, description="a" * 2000)
+
+    response = http.patch(f"/api/v1/expense/{record_id}", json={"description": "b" * 2001})
+    assert response.status_code == 422

@@ -10,6 +10,7 @@ from fastapi.openapi.utils import get_openapi
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
+from core.body_limit import BodyLimitMiddleware
 from core.config import settings
 
 from core.errors import internal_error_middleware, register_exception_handlers
@@ -28,6 +29,8 @@ _cors_kwargs: dict = {
 
 # Added first so it sits inside CORS: an unhandled 500 still carries CORS headers.
 app.add_middleware(BaseHTTPMiddleware, dispatch=internal_error_middleware)
+# Inside CORS too, so a 413 request_too_large is readable by the browser.
+app.add_middleware(BodyLimitMiddleware)
 app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
 app.add_middleware(
