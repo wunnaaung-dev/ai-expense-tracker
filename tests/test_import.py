@@ -1094,3 +1094,44 @@ async def test_a_chunk_retried_after_an_uncertain_write_lands_once(db, landed, r
     assert [item.status for item in response.results] == [retried_status] * 3
     assert len(storage.saved) == 3  # each row exactly once
     assert await DuplicateChecker(db, user_id).exists_many(hashes) == set(hashes)
+
+
+class EveryRowUncertainOnceStorage(UncertainOnceImportStorage):
+    """Notion's shape: no exception, but every item of the first chunk comes back write_uncertain."""
+
+    async def insert_many(self, items):
+        if not self.failed_once:
+            self.failed_once = True
+            if self.landed:
+                self.saved.extend(items)
+            return [BatchResult(filename="", status="failed", error=WRITE_UNCERTAIN, data=item)
+                    for item in items]
+        self.saved.extend(items)
+        return [BatchResult(filename="", status="success", data=item) for item in items]
+
+    async def find_by_entry_id(self, entry_id):
+        for record in self.saved:
+            if record.id == entry_id:
+                return record
+        return None
+
+
+from services.storage.errors import WRITE_UNCERTAIN  # noqa: E402
+
+
+@pytest.mark.parametrize("landed, retried_status", [(True, "duplicate"), (False, "success")])
+async def test_a_chunk_whose_every_row_is_uncertain_keeps_its_claims(db, landed, retried_status):
+    # Before S1 this raised a plain StorageWriteError and released every claim,
+    # so a retried chunk could import rows that had already landed a second time.
+    service, user_id = await wired_import_service(db)
+    _, entries, hashes = chunk()
+    storage = EveryRowUncertainOnceStorage(landed=landed)
+
+    with pytest.raises(StorageWriteUncertainError):
+        await service.commit(entries, storage)
+    assert await DuplicateChecker(db, user_id).exists_many(hashes) == set()  # pending, not released
+
+    response = await service.commit(entries, storage)
+
+    assert [item.status for item in response.results] == [retried_status] * 3
+    assert len(storage.saved) == 3  # each row exactly once

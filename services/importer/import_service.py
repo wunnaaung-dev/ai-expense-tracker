@@ -7,7 +7,7 @@ frontend drives its own progress bar and no job queue is involved.
 import asyncio
 import logging
 import uuid
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional
 
 from core.clock import today
 from schemas.expense import EntryCreate, ExpenseData
@@ -28,8 +28,7 @@ from services.importer.mapping import map_columns, normalize
 from services.importer.parser import as_text, parse_file
 from services.importer.rows import apply_dedup, build_rows, detect_date_order, prepare_rows, summarize
 from services.storage.abstract_storage_strategy import StorageStrategy
-from services.dedup.pending import resolve_pending
-from services.storage.errors import WRITE_UNCERTAIN, StorageWriteError, StorageWriteUncertainError
+from services.storage.batch_writer import BatchItem, ClaimedBatchWriter, record_url_or_none
 
 logger = logging.getLogger(__name__)
 
@@ -191,92 +190,35 @@ class ImportService:
         """Write one reviewed chunk. Every row hash is claimed first, so a chunk
         retried after a timeout (or a second tab) lands only once.
 
-        Mirrors EntryService._save_many: a claim failure fails only its own item,
-        a storage failure gives back every claim this request holds, and Notion's
-        mixed result releases only the rows that didn't land.
+        The claim/write/settle rules are the ones entry saves use
+        (services/storage/batch_writer.py): a row already imported fails only
+        itself, a storage failure gives back every claim this request holds,
+        Notion's mixed result releases only the rows that didn't land, and rows
+        that may have landed keep their claims pending for the retried chunk.
         """
         hashes = [DuplicateChecker.compute_row_hash(entry, entry.occurrence) for entry in entries]
         if len(hashes) != len(set(hashes)):
             # The same hash twice would claim against itself; a client bug.
             raise ImportDuplicateRowError()
 
-        # One statement claims the whole chunk (all or nothing if it fails).
-        claimed = await self.dedup.claim_many(hashes)
-        # Pending claims (left by an uncertain write) that storage shows never landed.
-        claimed |= await resolve_pending(self.dedup, storage, [h for h in hashes if h not in claimed])
-        skipped: Set[int] = {index for index, row_hash in enumerate(hashes) if row_hash not in claimed}
+        items = [BatchItem(record=_new_record(entry), dedup_key=row_hash)
+                 for entry, row_hash in zip(entries, hashes)]
+        outcomes = await ClaimedBatchWriter(self.dedup, self.on_saved).write(items, storage)
 
-        submitted = [index for index in range(len(entries)) if index not in skipped]
-        items = [_new_record(entries[index]) for index in submitted]
-
-        results = []
-        if items:  # every row was already imported: nothing to write at all
-            try:
-                results = await storage.insert_many(items)  # raises -> 502, nothing written
-                if len(results) != len(items):
-                    raise StorageWriteError(
-                        f"storage returned {len(results)} results for {len(items)} entries"
-                    )
-                if all(result.status != "success" for result in results):
-                    raise StorageWriteError(results[0].error or "Nothing was saved")
-            except StorageWriteUncertainError:
-                # It may have landed: keep the claims so a retried chunk can't import it twice.
-                try:
-                    await self.dedup.mark_pending({
-                        hashes[index]: item.id for index, item in zip(submitted, items)
-                    })
-                except Exception:
-                    logger.exception(
-                        "Failed to mark import row hashes pending after an uncertain write; they stay claimed"
-                    )
-                raise
-            except Exception:
-                await self._release(sorted(claimed))
-                raise
-
-            # The rows that didn't land must stay importable; a row that may have
-            # landed (Notion timeout) keeps its claim pending for the retried chunk.
-            await self._release([
-                hashes[index] for index, result in zip(submitted, results)
-                if result.status != "success" and result.error != WRITE_UNCERTAIN
-            ])
-            uncertain = {
-                hashes[index]: item.id for index, item, result in zip(submitted, items, results)
-                if result.status != "success" and result.error == WRITE_UNCERTAIN
-            }
-            if uncertain:
-                try:
-                    await self.dedup.mark_pending(uncertain)
-                except Exception:
-                    logger.exception("Failed to mark import row hashes pending; they stay claimed")
-
-            if any(result.status == "success" for result in results) and self.on_saved:
-                try:
-                    self.on_saved()
-                except Exception:
-                    logger.exception(
-                        "on_saved failed for user %s; the rows are saved but the cache may be stale",
-                        self.dedup.user_id,
-                    )
-
-        outcomes = dict(zip(submitted, results))
         response_items = []
-        for index, entry in enumerate(entries):
-            result = outcomes.get(index)
-            if result is None:
+        for entry, outcome in zip(entries, outcomes):
+            if outcome.status == "duplicate":
                 # The claim failed: this row is already imported, only it fails.
                 response_items.append(
-                    ImportItemResult(occurrence=entry.occurrence, status="duplicate", entry=_item(entry))
+                    ImportItemResult(occurrence=entry.occurrence, status="duplicate", entry=outcome.entry)
                 )
-                continue
-            saved = result.data or _item(entry)
-            if result.status == "success":
+            elif outcome.status == "success":
                 response_items.append(
                     ImportItemResult(
                         occurrence=entry.occurrence,
                         status="success",
-                        entry=saved,
-                        storage_url=await self._url(saved, storage),
+                        entry=outcome.entry,
+                        storage_url=await record_url_or_none(storage, outcome.entry),
                     )
                 )
             else:
@@ -284,8 +226,8 @@ class ImportService:
                     ImportItemResult(
                         occurrence=entry.occurrence,
                         status="failed",
-                        entry=saved,
-                        error=result.error,
+                        entry=outcome.entry,
+                        error=outcome.error,
                     )
                 )
         return ImportCommitResponse(
@@ -296,25 +238,3 @@ class ImportService:
                 duplicate=sum(1 for item in response_items if item.status == "duplicate"),
             ),
         )
-
-    async def _release(self, row_hashes: List[str]) -> None:
-        """Give claims back after a failed write, so those rows can be imported again.
-
-        A release that fails must not mask the outcome it is cleaning up: the
-        hashes may stay stuck, which only ever blocks those rows.
-        """
-        if not row_hashes:
-            return
-        try:
-            await self.dedup.release_many(row_hashes)
-        except Exception:
-            logger.exception(
-                "Failed to release import row hashes %s after write failure; hash may be stuck",
-                row_hashes,
-            )
-
-    async def _url(self, entry: ExpenseData, storage: StorageStrategy) -> Optional[str]:
-        try:
-            return await storage.record_url(entry)
-        except Exception:
-            return None  # the row is written; a missing link must not fail the call
