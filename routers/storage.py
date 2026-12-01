@@ -15,6 +15,7 @@ from schemas.storage import (
     NotionConnectRequest,
     NotionPage,
     NotionSetupRequest,
+    StorageProvidersResponse,
     StorageStatusResponse,
     StorageSwitchRequest,
     StorageSwitchResponse,
@@ -43,7 +44,16 @@ _PROVISION_ERRORS = {
 }
 
 
-@router.get("/storage", response_model=StorageStatusResponse)
+@router.get("/storage/providers", response_model=StorageProvidersResponse)
+async def list_storage_providers(
+    current_user: User = Depends(get_current_user),
+    service: StorageConfigService = Depends(get_storage_config_service),
+):
+    # Both providers and the default in one call; /storage and /storage/status are deprecated.
+    return await service.list_providers(current_user)
+
+
+@router.get("/storage", response_model=StorageStatusResponse, deprecated=True)
 async def get_storage_status(
     current_user: User = Depends(get_current_user),
     service: StorageConfigService = Depends(get_storage_config_service),
@@ -132,7 +142,7 @@ async def disconnect_notion(
     await service.disconnect_notion(current_user)
 
 
-@router.get("/storage/status", response_model=StorageStatusResponse)
+@router.get("/storage/status", response_model=StorageStatusResponse, deprecated=True)
 async def get_sheets_storage_status(
     current_user: User = Depends(get_current_user),
     service: SheetsProvisioningService = Depends(get_sheets_provisioning_service),

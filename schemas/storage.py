@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -26,6 +26,12 @@ class StorageStatusResponse(BaseModel):
     connected_at: Optional[datetime] = None
     # none | provisioning | ready | failed | needs_permission | schema_broken | missing
     status: Optional[str] = None
+
+
+class StorageProvidersResponse(BaseModel):
+    """Both providers in one answer (GET /storage/providers): always notion, then google_sheets."""
+    default_storage_provider: str
+    providers: List[StorageStatusResponse]
 
 
 class StorageSwitchRequest(BaseModel):

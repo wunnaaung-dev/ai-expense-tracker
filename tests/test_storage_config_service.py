@@ -216,3 +216,82 @@ def test_put_notion_maps_each_outcome(outcome, status_code, body):
         assert response.json() == body
     else:
         assert response.json()["code"] == "storage_read_failed"
+
+
+# --- GET /storage/providers (S5) --------------------------------------------------------
+
+from constants.storage_status import STATUS_NEEDS_PERMISSION  # noqa: E402
+
+
+async def add_row(db, user, provider, status, target_id):
+    db.add(UserStorageConfig(
+        user_id=user.id, provider=provider,
+        encrypted_credentials=encrypt_credentials({"access_token": "t"}),
+        target_id=target_id, storage_status=status,
+    ))
+    await db.commit()
+
+
+def by_provider(response):
+    return {item.provider: item for item in response.providers}
+
+
+async def test_providers_for_a_google_only_user(db):
+    user = User(google_sub="g", default_storage_provider="google_sheets")
+    db.add(user)
+    await db.commit()
+    await add_row(db, user, "google_sheets", STATUS_READY, "sheet-1")
+
+    response = await StorageConfigService(db).list_providers(user)
+
+    assert response.default_storage_provider == "google_sheets"
+    assert [item.provider for item in response.providers] == ["notion", "google_sheets"]
+    notion, sheets = by_provider(response)["notion"], by_provider(response)["google_sheets"]
+    assert (notion.connected, notion.status, notion.target_id) == (False, "none", None)
+    assert (sheets.connected, sheets.status, sheets.target_id) == (True, STATUS_READY, "sheet-1")
+
+
+@pytest.mark.parametrize("status", ["none", STATUS_NEEDS_PERMISSION])
+async def test_providers_for_a_notion_user_without_a_database(db, status):
+    user = User(notion_user_id="n", default_storage_provider="notion")
+    db.add(user)
+    await db.commit()
+    await add_row(db, user, "notion", status, None)
+
+    notion = by_provider(await StorageConfigService(db).list_providers(user))["notion"]
+    assert (notion.connected, notion.status) == (False, status)
+
+
+@pytest.mark.parametrize("default", ["notion", "google_sheets"])
+async def test_providers_when_both_are_ready(db, default):
+    user = User(google_sub="g", notion_user_id="n", default_storage_provider=default)
+    db.add(user)
+    await db.commit()
+    await add_row(db, user, "notion", STATUS_READY, "db-1")
+    await add_row(db, user, "google_sheets", STATUS_READY, "sheet-1")
+
+    response = await StorageConfigService(db).list_providers(user)
+
+    assert response.default_storage_provider == default
+    assert all(item.connected for item in response.providers)
+
+
+def test_providers_route_returns_the_service_answer():
+    from schemas.storage import StorageProvidersResponse, StorageStatusResponse
+
+    class Service:
+        async def list_providers(self, user):
+            return StorageProvidersResponse(
+                default_storage_provider="google_sheets",
+                providers=[StorageStatusResponse(connected=False, provider="notion", status="none")],
+            )
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    app.dependency_overrides[get_storage_config_service] = Service
+    try:
+        response = TestClient(app).get("/api/v1/storage/providers")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200
+    assert response.json()["default_storage_provider"] == "google_sheets"
+    assert response.json()["providers"][0]["provider"] == "notion"
