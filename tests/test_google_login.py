@@ -137,7 +137,8 @@ def test_missing_refresh_token_bounces_to_consent_once(make_client):
 
     first = client.get("/api/auth/google/callback")
     assert first.status_code == 302
-    assert first.headers["location"].endswith("/api/auth/google/login?reconsent=1")
+    # Relative, so it stays on the frontend host behind the Vercel rewrite.
+    assert first.headers["location"] == "/api/auth/google/login?reconsent=1"
 
     # Google still sent no refresh token: stop bouncing and report it.
     second = client.get("/api/auth/google/callback")
