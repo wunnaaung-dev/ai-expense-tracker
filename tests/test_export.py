@@ -80,3 +80,48 @@ def test_count(client):
 ])
 def test_bad_params_are_422(client, params):
     assert client.get("/api/v1/export", params=params).status_code == 422
+
+
+# --- formula injection (M8) ------------------------------------------------------------
+
+from services.export.exporter import to_csv, to_xlsx  # noqa: E402
+
+HOSTILE = [
+    "=HYPERLINK(\"http://evil.test\",\"click\")",
+    "+1+1",
+    "-2+3",
+    "@SUM(A1:A2)",
+    "\tTabbed",
+    "\rReturn",
+]
+
+
+def hostile_records():
+    records = [
+        ExpenseData(date=date(2026, 10, 22), amount=50, description=text, category="Food",
+                    type="expense", currency="THB", payment_channel="Cash", source="manual")
+        for text in HOSTILE
+    ]
+    records.append(ExpenseData(date=date(2026, 10, 22), amount=-50.0, description="Refund",
+                               category="Food", type="expense", currency="THB",
+                               payment_channel="Cash", source="manual"))
+    return records
+
+
+def test_csv_prefixes_text_that_would_run_as_a_formula():
+    rows = list(csv.reader(io.StringIO(to_csv(hostile_records()).decode("utf-8-sig"), newline="")))
+    assert [row[5] for row in rows[1:len(HOSTILE) + 1]] == ["'" + text for text in HOSTILE]
+    assert rows[-1][2] == "-50.0"  # a real negative amount is a number, never prefixed
+    assert rows[-1][5] == "Refund"
+
+
+def test_xlsx_keeps_formula_like_text_as_plain_text():
+    sheet = load_workbook(io.BytesIO(to_xlsx(hostile_records()))).active
+    for row_index, text in enumerate(HOSTILE, start=2):
+        cell = sheet.cell(row=row_index, column=6)
+        assert cell.data_type == "s"
+        # No visible `'`. XML normalizes a stored `\r` to `\n` on the way back in.
+        assert cell.value == text.replace("\r", "\n")
+    amount = sheet.cell(row=len(HOSTILE) + 2, column=3)
+    assert amount.value == -50
+    assert amount.data_type == "n"
