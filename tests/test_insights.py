@@ -248,6 +248,7 @@ def empty_cache():
     record_cache.clear()
 
 
+@pytest.mark.usefixtures("eager_refresh")
 async def test_cache_hit_refresh_and_target_change():
     storage = CountingStorage([rec(TODAY, 1)])
     tag = ("google_sheets", "sheet-1")
@@ -291,6 +292,7 @@ async def test_clear_empties_the_cache_for_all_users():
     assert storage.reads == 4
 
 
+@pytest.mark.usefixtures("eager_refresh")
 async def test_refresh_replaces_the_cached_entry():
     storage = CountingStorage([rec(TODAY, 1)])
     tag = ("google_sheets", "sheet-1")
@@ -320,6 +322,7 @@ def client(monkeypatch):
     app.dependency_overrides.clear()
 
 
+@pytest.mark.usefixtures("eager_refresh")
 def test_insights_endpoint(client):
     http, storage = client
     response = http.get("/api/v1/insights")

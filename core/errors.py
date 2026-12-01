@@ -5,7 +5,8 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
 from services.entries.errors import DuplicateEntryError, FileTooLargeError, TextTooLongError
-from services.extraction.errors import ExtractionUnavailableError
+from core.rate_limit import TooManyRequestsError
+from services.extraction.errors import AiQuotaExceededError, ExtractionUnavailableError
 from services.google_sheets.errors import (
     SpreadsheetMissingError,
 )
@@ -48,6 +49,22 @@ def register_exception_handlers(app: FastAPI) -> None:
             "extraction_unavailable",
             retryable=exc.retryable,
             message=str(exc),
+        )
+
+    @app.exception_handler(TooManyRequestsError)
+    async def too_many_requests(request: Request, exc: TooManyRequestsError):
+        # Our own per-user limit; distinct from 503 rate_limited (the storage provider throttling).
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"code": "too_many_requests", "retry_after": exc.retry_after},
+            headers={"Retry-After": str(exc.retry_after)},
+        )
+
+    @app.exception_handler(AiQuotaExceededError)
+    async def ai_quota_exceeded(request: Request, exc: AiQuotaExceededError):
+        return _error(
+            status.HTTP_429_TOO_MANY_REQUESTS, "ai_quota_exceeded",
+            limit=exc.limit, resets_at=exc.resets_at.isoformat(),
         )
 
     @app.exception_handler(StorageWriteError)

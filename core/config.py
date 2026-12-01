@@ -8,6 +8,8 @@ from constants.ai_models import GEMINI_THINKING_LEVEL_ORDER
 class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_thinking_level: str = "low"
+    # Gemini calls per user per Bangkok day (429 ai_quota_exceeded past it).
+    ai_daily_call_limit: int = Field(default=150, ge=1)
     
     google_client_id: str = Field(min_length=1)
     google_client_secret: str = Field(min_length=1)

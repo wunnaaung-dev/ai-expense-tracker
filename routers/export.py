@@ -5,12 +5,18 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from core.clock import today
 from core.dependencies import get_storage_service
+from core.rate_limit import rate_limit
 from core.security import get_current_user
 from schemas.expense import Currency, EntryFilter, EntryType
 from services.export.exporter import to_csv, to_xlsx
 from services.storage.abstract_storage_strategy import StorageStrategy
 
-router = APIRouter(prefix="/api/v1", tags=["export"], dependencies=[Depends(get_current_user)])
+# Both endpoints share one "export" bucket: each one reads all of the user's storage.
+router = APIRouter(
+    prefix="/api/v1",
+    tags=["export"],
+    dependencies=[Depends(get_current_user), Depends(rate_limit("export"))],
+)
 
 ExportFormat = Literal["csv", "xlsx"]
 

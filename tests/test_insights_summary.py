@@ -576,6 +576,7 @@ def test_explicit_range_and_currency_filter(client):
     assert body["defaultCurrency"] == "THB"
 
 
+@pytest.mark.usefixtures("eager_refresh")
 def test_cache_serves_every_currency_of_a_range_from_one_read(client):
     http, storage = client
     params = {"from": "2026-11-01", "to": "2026-11-30"}

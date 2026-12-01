@@ -26,6 +26,7 @@ from core.config import settings
 from services.extraction.abstract_audio_extraction_strategy import AudioExtractionStrategy
 from services.extraction.abstract_image_extraction_strategy import ImageExtractionStrategy
 from services.extraction.abstract_text_extraction_strategy import TextExtractionStrategy
+from services.extraction.ai_budget import AiBudget
 from services.extraction.errors import ExtractionUnavailableError
 from services.importer.abstract_mapping_strategy import ColumnMappingStrategy
 from services.importer.prompts import (
@@ -331,8 +332,12 @@ def _usage_counts(response) -> Optional[dict[str, int]]:
 class GeminiExtractor(
     ImageExtractionStrategy, TextExtractionStrategy, AudioExtractionStrategy, ColumnMappingStrategy
 ):
-    def __init__(self):
+    # Counts every Gemini call against the user's daily cap; None = uncapped.
+    budget: Optional[AiBudget] = None
+
+    def __init__(self, budget: Optional[AiBudget] = None):
         self.client = _shared_client()
+        self.budget = budget
 
     def _generate(self, contents, schema):
         kind, input_bytes, mime = _call_kind(contents)
@@ -397,6 +402,8 @@ class GeminiExtractor(
     async def _generate_async(self, contents, schema):
         """_generate off the event loop: the client call blocks, and extract_slips
         runs several of them at once (asyncio.to_thread hands each to a worker)."""
+        if self.budget is not None:
+            await self.budget.consume()
         return await asyncio.to_thread(self._generate, contents, schema)
 
     @staticmethod

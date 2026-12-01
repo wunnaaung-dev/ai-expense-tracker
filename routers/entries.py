@@ -3,6 +3,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 
 from core.dependencies import get_entry_service, get_storage_service
+from core.rate_limit import rate_limit
 from core.security import get_current_user
 from schemas.expense import (
     BatchSaveResponse,
@@ -38,7 +39,9 @@ async def _read_capped(upload: UploadFile, limit: int, name: str) -> bytes:
     return data
 
 
-@router.post("/entries/extract", response_model=ExtractResponse)
+@router.post(
+    "/entries/extract", response_model=ExtractResponse, dependencies=[Depends(rate_limit("extract"))]
+)
 async def extract_entry(
     type: EntryType = Form(...),
     mode: ExtractMode = Form(...),

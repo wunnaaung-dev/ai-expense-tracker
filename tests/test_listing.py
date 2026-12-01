@@ -186,6 +186,7 @@ def test_expense_income_and_dashboard_share_one_read(client):
     assert len(ListStorage.calls) == 1
 
 
+@pytest.mark.usefixtures("eager_refresh")
 def test_refresh_forces_a_read(client):
     assert client.get("/api/v1/expense").status_code == 200
     assert len(ListStorage.calls) == 1

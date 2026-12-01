@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from constants.storage_providers import GOOGLE_SHEETS_PROVIDER, NOTION_PROVIDER
 from constants.storage_status import STATUS_FAILED, STATUS_NEEDS_PERMISSION
 from core.crypto import decrypt_credentials, encrypt_credentials
+from models.ai_usage import AiUsage
 from models.sessions import UserSession
 from models.storage import ExpensesDedup, UserStorageConfig
 from models.users import User
@@ -80,6 +81,7 @@ class AuthService:
         await self._revoke_google_access(user.id)
         # Explicit deletes (not only the FK cascade) so every database removes the same rows.
         await self.db.execute(delete(ExpensesDedup).where(ExpensesDedup.user_id == user.id))
+        await self.db.execute(delete(AiUsage).where(AiUsage.user_id == user.id))
         await self.db.execute(delete(UserSession).where(UserSession.user_id == user.id))
         await self.db.execute(delete(UserStorageConfig).where(UserStorageConfig.user_id == user.id))
         await self.db.delete(user)

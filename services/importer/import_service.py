@@ -21,6 +21,7 @@ from schemas.imports import (
 )
 from services.dedup.hash_checker import DuplicateChecker
 from services.entries.entry_defaults import EntryDefaults
+from services.extraction.errors import AiQuotaExceededError
 from services.importer.abstract_mapping_strategy import ColumnMappingStrategy
 from services.importer.errors import ImportDuplicateRowError
 from services.importer.mapping import map_columns, normalize
@@ -139,6 +140,8 @@ class ImportService:
             suggested = await self.mapping_strategy.suggest_columns(
                 [header.name for header in parsed.headers], samples, ai_missing
             )
+        except AiQuotaExceededError:
+            raise  # a 429 says why the AI helped nowhere; a quietly degraded preview wouldn't
         except Exception:
             logger.warning("Column suggestion failed; leaving %s unmapped", list(ai_missing))
             return
@@ -156,6 +159,8 @@ class ImportService:
                 answer = await self.mapping_strategy.classify_categories(
                     values[:MAX_AI_CATEGORY_VALUES], entry_type
                 )
+            except AiQuotaExceededError:
+                raise
             except Exception:
                 logger.warning(
                     "Category classification failed for %s; %d values fall back to General",

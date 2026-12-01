@@ -1,8 +1,9 @@
 import asyncio
 import logging
 import weakref
-from datetime import date, datetime, timezone
-from typing import Dict, List, NamedTuple, Tuple
+from collections import deque
+from datetime import date, datetime, timedelta, timezone
+from typing import Deque, Dict, List, NamedTuple, Optional, Tuple
 
 from cachetools import TTLCache
 
@@ -20,6 +21,13 @@ _summaries: TTLCache = TTLCache(maxsize=1024, ttl=60)
 _locks: "weakref.WeakValueDictionary[int, asyncio.Lock]" = weakref.WeakValueDictionary()
 # Bumped by invalidate(): a fetch that started before it must not write its result back.
 _generations: Dict[int, int] = {}
+
+# `refresh=true` is a hint, never a 429: it is served from the cache when the
+# cached data is younger than this, or past this many real re-reads a minute.
+REFRESH_MIN_AGE = timedelta(seconds=10)
+REFRESHES_PER_MINUTE = 6
+# user id -> times of the real refreshes in the last minute.
+_refreshes: Dict[int, Deque[datetime]] = {}
 
 StorageTag = Tuple[str, str]
 
@@ -44,6 +52,9 @@ async def get_records(
     # Callers always get a shallow copy: the cached list is shared across requests.
     # The ExpenseData records inside it are shared too and must never be mutated.
     requested_at = datetime.now(timezone.utc)
+    if refresh:
+        cached = _records.get(user_id)
+        refresh = _refresh_allowed(user_id, cached.fetched_at if cached and cached.tag == tag else None)
     if not refresh:
         cached = _records.get(user_id)
         if cached is not None and cached.tag == tag:
@@ -87,6 +98,9 @@ async def get_summary(
     returned totals are shared with other cache hits and must never be mutated.
     """
     key = (user_id, tag, date_from, date_to)
+    if refresh:
+        cached = _summaries.get(key)
+        refresh = _refresh_allowed(user_id, cached.generated_at if cached else None)
     if not refresh:
         cached = _summaries.get(key)
         if cached is not None:
@@ -102,6 +116,27 @@ async def get_summary(
     return totals, generated_at
 
 
+def _refresh_allowed(user_id: int, cached_at: Optional[datetime]) -> bool:
+    """Whether a `refresh=true` really re-reads storage; counts it when it does.
+
+    Nothing cached means there is nothing to fall back on, so that read always
+    happens (and isn't counted: it is a plain miss).
+    """
+    if cached_at is None:
+        return True
+    now = datetime.now(timezone.utc)
+    if now - cached_at < REFRESH_MIN_AGE:
+        return False
+    recent = _refreshes.setdefault(user_id, deque())
+    while recent and recent[0] <= now - timedelta(minutes=1):
+        recent.popleft()
+    if len(recent) >= REFRESHES_PER_MINUTE:
+        logger.info("[cache] refresh throttled user=%s", user_id)
+        return False
+    recent.append(now)
+    return True
+
+
 def invalidate(user_id: int) -> None:
     _records.pop(user_id, None)
     # Summaries are keyed by (user, tag, range), so drop the user's entries by scan.
@@ -115,3 +150,4 @@ def clear() -> None:
     _summaries.clear()
     _generations.clear()
     _locks.clear()
+    _refreshes.clear()

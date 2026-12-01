@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, UploadFile, status
 from pydantic import ValidationError
 
 from core.dependencies import get_import_service, get_storage_service
+from core.rate_limit import rate_limit
 from core.security import get_current_user
 from schemas.imports import (
     ImportCommitRequest,
@@ -43,7 +44,11 @@ def _mapping_from(raw: Optional[str]) -> ImportMapping:
         raise ImportInvalidMappingError(f"mapping is not valid: {exc}") from exc
 
 
-@router.post("/import/preview", response_model=ImportPreviewResponse)
+@router.post(
+    "/import/preview",
+    response_model=ImportPreviewResponse,
+    dependencies=[Depends(rate_limit("import_preview"))],
+)
 async def preview_import(
     file: UploadFile = File(...),
     mapping: Optional[str] = Form(default=None),

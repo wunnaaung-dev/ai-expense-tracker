@@ -11,6 +11,8 @@ os.environ["SESSION_SECRET"] = "test-session-secret-0123456789-01234"
 os.environ["CREDENTIALS_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
 os.environ["DATABASE_URL"] = "postgresql://test:test@localhost:5432/test"
 os.environ["FRONTEND_URL"] = "http://frontend.test"
+# Loops of extract calls must never trip the daily AI cap; its own tests pass a small limit.
+os.environ["AI_DAILY_CALL_LIMIT"] = "100000"
 
 import pytest  # noqa: E402
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
@@ -55,3 +57,23 @@ def clear_notion_schema_cache():
     _properties_cache.clear()
     yield
     _properties_cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limits():
+    """The per-user limiter is per process and tests reuse user ids: start every test empty."""
+    from core.rate_limit import limiter
+
+    limiter.reset()
+    yield
+    limiter.reset()
+
+
+@pytest.fixture
+def eager_refresh(monkeypatch):
+    """For tests of the re-read itself: refresh=true right after a read still re-reads."""
+    from datetime import timedelta
+
+    from services.storage import record_cache
+
+    monkeypatch.setattr(record_cache, "REFRESH_MIN_AGE", timedelta(0))

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from constants.storage_providers import GOOGLE_SHEETS_PROVIDER, NOTION_PROVIDER
 from constants.storage_status import STATUS_NEEDS_PERMISSION, STATUS_NONE, STATUS_READY
+from core.config import settings
 from core.crypto import decrypt_credentials
 from core.db import get_db
 from core.security import get_current_user
@@ -19,6 +20,7 @@ from services.entries.entry_service import EntryService
 from services.extraction.abstract_audio_extraction_strategy import AudioExtractionStrategy
 from services.extraction.abstract_image_extraction_strategy import ImageExtractionStrategy
 from services.extraction.abstract_text_extraction_strategy import TextExtractionStrategy
+from services.extraction.ai_budget import AiBudget
 from services.extraction.gemini_extractor import GeminiExtractor
 from services.google.credentials import get_google_access_token
 from services.google.errors import GooglePermissionError
@@ -208,14 +210,27 @@ def get_settings_service(
 ) -> SettingsService:
     return SettingsService(db, current_user)
 
-def get_image_extraction_service() -> ImageExtractionStrategy:
-    return GeminiExtractor()
+def get_gemini_extractor(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> GeminiExtractor:
+    """One extractor per request (FastAPI caches it), counting calls against the daily cap."""
+    return GeminiExtractor(budget=AiBudget(db, current_user.id, settings.ai_daily_call_limit))
 
-def get_text_extraction_service() -> TextExtractionStrategy:
-    return GeminiExtractor()
+def get_image_extraction_service(
+    extractor: GeminiExtractor = Depends(get_gemini_extractor),
+) -> ImageExtractionStrategy:
+    return extractor
 
-def get_audio_extraction_service() -> AudioExtractionStrategy:
-    return GeminiExtractor()
+def get_text_extraction_service(
+    extractor: GeminiExtractor = Depends(get_gemini_extractor),
+) -> TextExtractionStrategy:
+    return extractor
+
+def get_audio_extraction_service(
+    extractor: GeminiExtractor = Depends(get_gemini_extractor),
+) -> AudioExtractionStrategy:
+    return extractor
 
 def get_entry_service(
     image_extraction: ImageExtractionStrategy = Depends(get_image_extraction_service),
@@ -237,8 +252,10 @@ def get_entry_service(
     )
 
 
-def get_column_mapping_service() -> ColumnMappingStrategy:
-    return GeminiExtractor()
+def get_column_mapping_service(
+    extractor: GeminiExtractor = Depends(get_gemini_extractor),
+) -> ColumnMappingStrategy:
+    return extractor
 
 
 def get_import_service(
