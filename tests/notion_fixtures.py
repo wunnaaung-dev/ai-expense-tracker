@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 from services.notion.schema import FIELDS, NotionSchema
 
 # field -> property id. "title" is what Notion uses for the title property.
-FIELD_IDS = {"description": "title", "amount": "a1", "date": "d1", "category": "c1", "currency": "c2", "type": "t1"}
+FIELD_IDS = {"description": "title", "amount": "a1", "date": "d1", "category": "c1", "currency": "c2", "type": "t1", "entry_id": "e1"}
 DEFAULT_NAMES = {f.name: f.default_name for f in FIELDS}
 TYPES = {f.name: f.type for f in FIELDS}
 ID_BY_DEFAULT_NAME = {DEFAULT_NAMES[name]: property_id for name, property_id in FIELD_IDS.items()}

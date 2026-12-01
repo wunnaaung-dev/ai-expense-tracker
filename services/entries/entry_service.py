@@ -2,7 +2,8 @@ import asyncio
 import logging
 import time
 import uuid
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Literal, Optional, Set, Tuple
 
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
@@ -32,7 +33,12 @@ from services.extraction.abstract_image_extraction_strategy import ImageExtracti
 from services.extraction.abstract_text_extraction_strategy import TextExtractionStrategy
 from services.storage.abstract_storage_strategy import StorageStrategy
 from services.dedup.pending import resolve_pending
-from services.storage.errors import RecordNotFoundError, StorageWriteError, StorageWriteUncertainError
+from services.storage.errors import (
+    WRITE_UNCERTAIN,
+    RecordNotFoundError,
+    StorageWriteError,
+    StorageWriteUncertainError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,13 +67,39 @@ def _item(entry: EntryCreate) -> ExpenseData:
     )
 
 
-def _new_record(entry) -> ExpenseData:
-    """The record to write, with its id chosen up front.
+def _new_record(entry: EntryCreate) -> ExpenseData:
+    """The record to write, with its id chosen up front: the client's `client_id`, else a new one.
 
     Knowing the id before the write lets a claim left pending by an uncertain
     write be checked against storage later (services/dedup/pending.py).
     """
-    return _item(entry).model_copy(update={"id": str(uuid.uuid4())})
+    record_id = str(entry.client_id) if entry.client_id else str(uuid.uuid4())
+    return _item(entry).model_copy(update={"id": record_id})
+
+
+def _entry_key(entry: EntryCreate) -> str:
+    """The dedup claim for a `client_id`; prefixed so it never collides with a slip or row hash."""
+    return f"entry:{entry.client_id}"
+
+
+def _claims_of(entries: List[EntryCreate], items: Dict[int, ExpenseData], indexes) -> Dict[str, str]:
+    """Every claim these items hold (slip hash and/or client_id key) -> the id each was written with."""
+    claims: Dict[str, str] = {}
+    for index in indexes:
+        entry = entries[index]
+        if entry.slip_hash:
+            claims[entry.slip_hash] = items[index].id
+        if entry.client_id:
+            claims[_entry_key(entry)] = items[index].id
+    return claims
+
+
+@dataclass
+class _Outcome:
+    """One entry's result in request order: written, failed, a known slip, or a replayed client_id."""
+    status: Literal["success", "failed", "duplicate", "replayed"]
+    entry: ExpenseData
+    error: Optional[str] = None
 
 
 def _as_complete_entry(entry: ExpenseData) -> dict:
@@ -267,6 +299,8 @@ class EntryService:
 
         Like a failed release, a failure here must not mask the write error.
         """
+        if not record_ids:
+            return
         try:
             await self.dedup.mark_pending(record_ids)
         except Exception:
@@ -276,40 +310,18 @@ class EntryService:
             )
 
     async def save(self, entry: EntryCreate, storage: StorageStrategy) -> EntrySaveResponse:
-        # Claimed before writing so the same slip saved from two tabs lands only once.
-        # A claim left pending by an uncertain write is checked against storage first.
-        if entry.slip_hash and not (
-            await self.dedup.claim(entry.slip_hash)
-            or entry.slip_hash in await resolve_pending(self.dedup, storage, [entry.slip_hash])
-        ):
+        """Write one reviewed entry. A retry of a `client_id` that already landed is
+        answered with the stored record (`replayed`) instead of writing it twice."""
+        (outcome,) = await self._write([entry], storage)
+        if outcome.status == "duplicate":
             raise DuplicateEntryError(entry.slip_hash)
-
-        item = _new_record(entry)
-        try:
-            results = await storage.insert_many([item])
-            if not results or results[0].status != "success" or results[0].data is None:
-                raise StorageWriteError(results[0].error if results else "Nothing was saved")
-        except StorageWriteUncertainError:
-            # It may have landed: keep the claim so a retry can't save it twice.
-            if entry.slip_hash:
-                await self._keep_pending({entry.slip_hash: item.id})
-            raise
-        except Exception:
-            if entry.slip_hash:
-                await self._release_claims([entry.slip_hash])
-            raise
-
-        saved = results[0].data
-        if self.on_saved:
-            try:
-                self.on_saved()
-            except Exception:
-                # the row is written; a stale cache must not fail the call
-                logger.exception(
-                    "on_saved failed for user %s; the entry is saved but the cache may be stale",
-                    self.dedup.user_id,
-                )
-        return await self._with_url(saved, storage)
+        if outcome.status == "failed":
+            if outcome.error == WRITE_UNCERTAIN:
+                raise StorageWriteUncertainError("The write may have landed")
+            raise StorageWriteError(outcome.error or "Nothing was saved")
+        response = await self._with_url(outcome.entry, storage)
+        response.replayed = outcome.status == "replayed"
+        return response
 
     async def save_many(self, entries: List[EntryCreate], storage: StorageStrategy) -> BatchSaveResponse:
         """Write a batch, then log how long it took and how many Google calls it made."""
@@ -328,91 +340,136 @@ class EntryService:
     async def _save_many(self, entries: List[EntryCreate], storage: StorageStrategy) -> BatchSaveResponse:
         """Write several reviewed entries from one extract in a single storage call.
 
-        One call keeps the Sheets append atomic and gives Notion one round of
-        concurrent writes. A mixed Notion result is reported per item so the
-        client retries only what failed — the successes already have their ids.
-
-        Slips are claimed first, like the single-entry path: a hash already taken
-        (saved from another tab) fails only its own item with `duplicate_entry`
-        while the rest of the batch still lands. Every claim this request holds is
-        given back when the write fails, and only the failed items' claims when
-        Notion partially fails — so nothing already saved is written twice and
-        everything that didn't land stays savable.
+        Per item, in request order: a slip already saved fails alone with
+        `duplicate_entry`, a `client_id` already saved succeeds as `replayed`, and
+        a Notion item that failed (or may have landed) is reported on its own.
         """
-        # One statement claims every slip of the batch (all or nothing if it fails).
-        claimed = await self.dedup.claim_many([entry.slip_hash for entry in entries if entry.slip_hash])
-        # Pending claims (left by an uncertain write) that storage shows never landed.
-        claimed |= await resolve_pending(self.dedup, storage, [
-            entry.slip_hash for entry in entries if entry.slip_hash and entry.slip_hash not in claimed
-        ])
-        # Indexes whose claim failed: that slip is already saved.
-        skipped: Set[int] = {
-            index for index, entry in enumerate(entries)
-            if entry.slip_hash and entry.slip_hash not in claimed
+        batch = []
+        for outcome in await self._write(entries, storage):
+            if outcome.status == "duplicate":
+                batch.append(BatchItemResult(status="failed", entry=outcome.entry, error="duplicate_entry"))
+            elif outcome.status == "failed":
+                batch.append(BatchItemResult(status="failed", entry=outcome.entry, error=outcome.error))
+            else:
+                batch.append(BatchItemResult(
+                    status="success",
+                    entry=outcome.entry,
+                    storage_url=await self._url(outcome.entry, storage),
+                    replayed=outcome.status == "replayed",
+                ))
+        return BatchSaveResponse(results=batch)
+
+    async def _claim_client_ids(
+        self, entries: List[EntryCreate], storage: StorageStrategy
+    ) -> Dict[int, ExpenseData]:
+        """Claim every `client_id`; returns the entries an earlier attempt already saved.
+
+        A claim already taken means that id was saved before (the stored record is
+        replayed), unless it is pending — left by a write that may have landed — and
+        storage shows it never did; then this request takes it over and writes.
+        """
+        keys = {index: _entry_key(entry) for index, entry in enumerate(entries) if entry.client_id}
+        if not keys:
+            return {}
+        claimed = await self.dedup.claim_many(list(keys.values()))
+        claimed |= await resolve_pending(self.dedup, storage, [key for key in keys.values() if key not in claimed])
+        replayed: Dict[int, ExpenseData] = {}
+        for index, key in keys.items():
+            if key in claimed:
+                continue
+            # Gone since (deleted by the user) or still being written by a concurrent
+            # request with the same id: either way nothing new is written.
+            found = await storage.find_by_entry_id(str(entries[index].client_id))
+            replayed[index] = found or _new_record(entries[index])
+        return replayed
+
+    async def _write(self, entries: List[EntryCreate], storage: StorageStrategy) -> List["_Outcome"]:
+        """Claim, write once, and settle every claim: the shared core of save and save_many.
+
+        Claims are taken before writing — a `client_id` (retry safety) and a slip hash
+        (the same photo from two tabs) — so nothing lands twice. Every claim this
+        request holds goes back when nothing landed, only the failed items' claims when
+        some did, and a write that may have landed keeps its claims pending (with the
+        id it was sent with) for the retry to check in storage.
+        """
+        replayed = await self._claim_client_ids(entries, storage)
+        remaining = [index for index in range(len(entries)) if index not in replayed]
+
+        # One statement claims every slip (all or nothing if it fails); pending claims
+        # that storage shows never landed are then taken over.
+        slips = [entries[index].slip_hash for index in remaining if entries[index].slip_hash]
+        claimed_slips = await self.dedup.claim_many(slips) if slips else set()
+        claimed_slips |= await resolve_pending(
+            self.dedup, storage, [slip for slip in slips if slip not in claimed_slips]
+        )
+        duplicates: Set[int] = {
+            index for index in remaining
+            if entries[index].slip_hash and entries[index].slip_hash not in claimed_slips
         }
+        # A slip that is a duplicate isn't written, so its client_id claim goes back.
+        await self._release_claims([
+            _entry_key(entries[index]) for index in sorted(duplicates) if entries[index].client_id
+        ])
 
-        # The written subset, in request order; each entry keeps its hash (or None)
-        # so a result can be tied back to the claim it owns.
-        submitted = [(entries[index], entries[index].slip_hash) for index in range(len(entries)) if index not in skipped]
-        items = [_new_record(entry) for entry, _ in submitted]
-
-        results: List[BatchResult] = []
-        if items:  # every slip was a duplicate: nothing to write at all
+        submitted = [index for index in remaining if index not in duplicates]
+        items = {index: _new_record(entries[index]) for index in submitted}
+        results: Dict[int, BatchResult] = {}
+        if submitted:  # every item was a duplicate or a replay: nothing to write at all
             try:
-                results = await storage.insert_many(items)  # raises -> 502, nothing written
-                if len(results) != len(items):
+                stored = await storage.insert_many([items[index] for index in submitted])
+                if len(stored) != len(submitted):
                     # A short result list would silently drop rows the client believes it sent.
                     raise StorageWriteError(
-                        f"storage returned {len(results)} results for {len(items)} entries"
+                        f"storage returned {len(stored)} results for {len(submitted)} entries"
                     )
-                if all(result.status != "success" for result in results):
-                    raise StorageWriteError(results[0].error or "Nothing was saved")
             except StorageWriteUncertainError:
                 # It may have landed: keep every claim so a retry can't save it twice.
-                await self._keep_pending({
-                    slip_hash: item.id for (_, slip_hash), item in zip(submitted, items) if slip_hash
-                })
+                await self._keep_pending(_claims_of(entries, items, submitted))
                 raise
             except Exception:
                 # Nothing landed, so every claim this request holds goes back.
-                await self._release_claims(sorted(claimed))
+                await self._release_claims(sorted(_claims_of(entries, items, submitted)))
                 raise
+            results = dict(zip(submitted, stored))
 
-            # The failed items didn't land, so their slips must stay savable.
-            await self._release_claims([
-                slip_hash for (_, slip_hash), result in zip(submitted, results)
-                if slip_hash and result.status != "success"
-            ])
+            failed = [index for index in submitted if results[index].status != "success"]
+            uncertain = [index for index in failed if results[index].error == WRITE_UNCERTAIN]
+            # What didn't land must stay savable; what may have landed stays pending.
+            await self._release_claims(sorted(_claims_of(
+                entries, items, [index for index in failed if index not in uncertain]
+            )))
+            if uncertain:
+                await self._keep_pending(_claims_of(entries, items, uncertain))
+            if len(failed) == len(submitted) and not replayed:
+                if uncertain:
+                    raise StorageWriteUncertainError("The write may have landed")
+                raise StorageWriteError(results[submitted[0]].error or "Nothing was saved")
 
-            if any(result.status == "success" for result in results) and self.on_saved:
-                try:
-                    self.on_saved()
-                except Exception:
-                    logger.exception(
-                        "on_saved failed for user %s; the entries are saved but the cache may be stale",
-                        self.dedup.user_id,
-                    )
-
-        # Per item, in request order: the skipped ones fail alone, the rest take
-        # their storage result.
-        outcomes = {
-            index: result for index, result in zip((i for i in range(len(entries)) if i not in skipped), results)
-        }
-        batch = []
-        for index, entry in enumerate(entries):
-            result = outcomes.get(index)
-            if result is None:
-                # The claim failed: this slip is already saved, only this item fails.
-                batch.append(
-                    BatchItemResult(status="failed", entry=_item(entry), error="duplicate_entry")
+        if self.on_saved and (replayed or any(result.status == "success" for result in results.values())):
+            # A replay may follow a write whose response was lost: refresh the cache too.
+            try:
+                self.on_saved()
+            except Exception:
+                # the rows are written; a stale cache must not fail the call
+                logger.exception(
+                    "on_saved failed for user %s; the entries are saved but the cache may be stale",
+                    self.dedup.user_id,
                 )
-                continue
-            saved = result.data or _item(entry)
-            if result.status == "success":
-                batch.append(BatchItemResult(status="success", entry=saved, storage_url=await self._url(saved, storage)))
+
+        outcomes: List[_Outcome] = []
+        for index, entry in enumerate(entries):
+            if index in replayed:
+                outcomes.append(_Outcome("replayed", replayed[index]))
+            elif index in duplicates:
+                outcomes.append(_Outcome("duplicate", _item(entry)))
             else:
-                batch.append(BatchItemResult(status="failed", entry=saved, error=result.error))
-        return BatchSaveResponse(results=batch)
+                result = results[index]
+                saved = result.data or items[index]
+                if result.status == "success":
+                    outcomes.append(_Outcome("success", saved))
+                else:
+                    outcomes.append(_Outcome("failed", saved, result.error))
+        return outcomes
 
     # --- update / delete --------------------------------------------------------------
 

@@ -120,6 +120,7 @@ class FakePages:
 
     async def create(self, parent, properties):
         self.created.append(properties)
+        return {"id": f"page-{len(self.created)}"}
 
 
 def notion_with(properties, pages=()):
@@ -141,7 +142,7 @@ def notion_page(page_id, currency=None, entry_type=None):
 async def test_notion_adds_missing_currency_property_on_write():
     service = notion_with(ds_properties("description", "amount", "date"))
     await service.insert_many([expense(currency="USD")])
-    assert list(service.client.data_sources.updates[0]) == ["Category", "Currency", "Type"]
+    assert list(service.client.data_sources.updates[0]) == ["Category", "Currency", "Type", "Sati ID"]
     assert service.client.pages.created[0]["new-Currency"] == {"select": {"name": "USD"}}
 
     await service.insert_many([expense(currency="USD")])

@@ -168,7 +168,7 @@ async def test_update_backfills_missing_properties_first():
 
     await service.update("p-1", {"currency": "USD"})
 
-    assert list(service.client.data_sources.updates[0]) == ["Currency", "Type"]
+    assert list(service.client.data_sources.updates[0]) == ["Currency", "Type", "Sati ID"]
     # Written under the id Notion gave the new property.
     assert service.client.pages.updates[0][1]["properties"] == {"new-Currency": {"select": {"name": "USD"}}}
 
@@ -523,15 +523,113 @@ async def test_update_timeout_may_have_landed():
 from schemas.expense import ExpenseData  # noqa: E402
 
 
-async def test_insert_drops_the_id_chosen_for_sheets():
-    # The services pick an id before every write (for pending claims); Notion pages have their own.
+async def test_insert_returns_the_page_id_and_stores_the_chosen_id_in_sati_id():
+    # The services pick an id before every write (for pending claims and client_id retries);
+    # the page id addresses the record from then on, the chosen id goes into "Sati ID".
     service = notion_with(pages=[])
+    sent = []
 
     async def create(parent, properties):
+        sent.append(properties)
         return {"id": "page-1"}
     service.client.pages.create = create
     item = ExpenseData(date=date(2026, 11, 12), amount=50, description="tea", category="Food", id="pre-chosen")
 
     results = await service.insert_many([item])
 
-    assert results[0].status == "success" and results[0].data.id is None
+    assert results[0].status == "success" and results[0].data.id == "page-1"
+    assert sent[0]["e1"] == {"rich_text": [{"text": {"content": "pre-chosen"}}]}  # keyed by property id
+
+
+# --- entry ids and uncertain writes (M4) ---------------------------------------------
+
+import asyncio  # noqa: E402
+
+from services.storage.errors import WRITE_UNCERTAIN  # noqa: E402
+
+
+class ScriptedPages:
+    """pages.create that raises each scripted error in turn, then succeeds."""
+
+    def __init__(self, *errors):
+        self.errors = list(errors)
+        self.attempts = 0
+
+    async def create(self, parent, properties):
+        self.attempts += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return {"id": f"page-{self.attempts}"}
+
+
+def scripted_service(*errors):
+    service = notion_with()
+    service.client.pages = ScriptedPages(*errors)
+    return service
+
+
+@pytest.mark.parametrize("errors", [
+    [RequestTimeoutError()],
+    [httpx.ReadTimeout("slow")],
+    [api_error(APIErrorCode.ServiceUnavailable, 503)] * 4,  # still 503 after every retry
+    [api_error(APIErrorCode.InternalServerError, 500)],
+], ids=["timeout", "network", "503-after-retries", "500"])
+async def test_an_unanswered_insert_is_uncertain_not_failed(no_sleep, errors):
+    result = await scripted_service(*errors)._insert_one(expense_item(), SCHEMA)
+    assert (result.status, result.error) == ("failed", WRITE_UNCERTAIN)
+
+
+async def test_a_refused_insert_is_a_plain_failure(no_sleep):
+    result = await scripted_service(api_error(APIErrorCode.ValidationError, 400))._insert_one(expense_item(), SCHEMA)
+    assert result.status == "failed" and result.error != WRITE_UNCERTAIN
+
+
+async def test_a_batch_where_everything_may_have_landed_is_uncertain(no_sleep):
+    service = scripted_service(RequestTimeoutError(), RequestTimeoutError())
+    with pytest.raises(StorageWriteUncertainError):
+        await service.insert_many([expense_item(), expense_item()])
+
+
+async def test_a_partly_uncertain_batch_reports_per_item(no_sleep):
+    service = scripted_service(RequestTimeoutError())  # only the first create times out
+    service.semaphore = asyncio.Semaphore(1)  # one create at a time, so the timeout hits the first
+
+    results = await service.insert_many([expense_item(), expense_item()])
+
+    assert [(r.status, r.error) for r in results] == [("failed", WRITE_UNCERTAIN), ("success", None)]
+
+
+def sati_page(page_id, entry_id):
+    p = page(page_id)
+    p["properties"]["Sati ID"] = {"id": "e1", "rich_text": [{"plain_text": entry_id}]}
+    return p
+
+
+async def test_find_by_entry_id_queries_the_sati_id_property_by_id():
+    service = notion_with(pages=[sati_page("page-9", "client-1")])
+
+    record = await service.find_by_entry_id("client-1")
+
+    assert record.id == "page-9"  # the record is still addressed by its page id
+    assert service.client.data_sources.queries[-1]["filter"] == {
+        "property": "e1", "rich_text": {"equals": "client-1"},
+    }
+
+
+async def test_find_by_entry_id_is_none_when_nothing_matches():
+    service = notion_with(pages=[])
+    assert await service.find_by_entry_id("client-1") is None
+
+
+async def test_find_by_entry_id_is_none_without_the_property_and_never_queries():
+    service = notion_with(properties=ds_properties("description", "amount", "date", "category", "currency", "type"))
+    assert await service.find_by_entry_id("client-1") is None
+    assert service.client.data_sources.queries == []
+
+
+async def test_repair_also_adds_the_missing_optional_properties():
+    service = notion_with(properties=ds_properties("description", "amount", "date", "category", "currency", "type"))
+
+    await service.repair()
+
+    assert list(service.client.data_sources.updates[-1]) == ["Sati ID"]

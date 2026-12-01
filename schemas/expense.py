@@ -1,4 +1,5 @@
 from decimal import Decimal
+from uuid import UUID
 from typing import Literal, Optional, List
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -112,6 +113,10 @@ class EntryCreate(BaseModel):
     payment_channel: PaymentChannel
     source: ExpenseSource
     slip_hash: Optional[str] = None
+    # Chosen by the client once per draft and re-sent on every retry of it: a retry of
+    # a save that already landed is answered with that record (`replayed`) instead of
+    # writing it again. Optional: without it a save is not retry-safe.
+    client_id: Optional[UUID] = None
 
     @field_validator("description")
     @classmethod
@@ -133,6 +138,8 @@ class EntrySaveResponse(BaseModel):
     entry: ExpenseData
     # Link to the saved row ("Open in Google Sheets"); None when it can't be built.
     storage_url: Optional[str] = None
+    # True when this `client_id` was already saved by an earlier attempt: nothing new was written.
+    replayed: bool = False
 
 class EntryBatchCreate(BaseModel):
     """The reviewed drafts from one extract, saved in one call.
@@ -149,6 +156,9 @@ class EntryBatchCreate(BaseModel):
         hashes = [entry.slip_hash for entry in self.entries if entry.slip_hash]
         if len(hashes) != len(set(hashes)):
             raise ValueError("the same slip_hash appears twice in one batch")
+        client_ids = [entry.client_id for entry in self.entries if entry.client_id]
+        if len(client_ids) != len(set(client_ids)):
+            raise ValueError("the same client_id appears twice in one batch")
         return self
 
 class BatchItemResult(BaseModel):
@@ -158,6 +168,8 @@ class BatchItemResult(BaseModel):
     # Link to the saved row; None when it can't be built or the item failed.
     storage_url: Optional[str] = None
     error: Optional[str] = None
+    # True when this item's `client_id` was already saved by an earlier attempt (status "success").
+    replayed: bool = False
 
 class BatchSaveResponse(BaseModel):
     results: List[BatchItemResult]

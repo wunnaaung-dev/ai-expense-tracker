@@ -54,3 +54,8 @@ class StorageIsDefaultError(Exception):
     def __init__(self, provider: str):
         super().__init__(f"{provider} is the default storage; switch the default first")
         self.provider = provider
+
+
+# BatchResult.error for an item whose write got no clear answer (timeout, 5xx):
+# it may have landed, so its claim is kept pending instead of released.
+WRITE_UNCERTAIN = "write_uncertain"

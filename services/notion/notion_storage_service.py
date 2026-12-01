@@ -21,6 +21,7 @@ from services.storage.errors import (
     StorageSchemaBrokenError,
     StorageWriteError,
     StorageWriteUncertainError,
+    WRITE_UNCERTAIN,
 )
 from services.storage.filters import matches
 from schemas.expense import BatchResult, EntryFilter, ExpenseData
@@ -294,10 +295,8 @@ class NotionStorageService(StorageStrategy):
         return await self._add_properties(missing)
 
     async def repair(self) -> None:
-        """Re-create every missing required property (Notion's schema_broken), then re-map.
-
-        Optional ones are left to the next write's backfill.
-        """
+        """Re-create every missing required property (Notion's schema_broken), then re-map
+        and add the optional ones the database lacks (the same backfill a write does)."""
         invalidate_schema(self.database_id)
         self._schema_cache = None
         _, missing = resolve(await self._properties(fresh=True), self._stored)
@@ -307,7 +306,7 @@ class NotionStorageService(StorageStrategy):
             self._schema_cache = NotionSchema(ids=dict(self._stored))
             await self._add_properties(missing)
             self._schema_cache = None
-        await self._schema()  # raises if it is still broken
+        await self._ensure_properties()  # raises if it is still broken
         if self._on_status:
             await self._on_status(STATUS_READY)
 
@@ -326,15 +325,23 @@ class NotionStorageService(StorageStrategy):
             attempt = 0
             while True:
                 try:
-                    await self.client.pages.create(
+                    page = await self.client.pages.create(
                         parent={"database_id": self.database_id},
                         properties=build_properties(item, schema),
                     )
-                    # Notion addresses the page by its own id; drop the one chosen for Sheets.
-                    return BatchResult(filename="", status="success", data=item.model_copy(update={"id": None}))
+                    # The page id is the record's id from now on (update/delete address it);
+                    # the entry id chosen before the write stays in the "Sati ID" property.
+                    return BatchResult(filename="", status="success", data=item.model_copy(update={"id": page.get("id")}))
+                except (RequestTimeoutError, httpx.TransportError):
+                    # No answer: the page may exist. The claim stays pending, never released.
+                    return BatchResult(filename="", status="failed", data=item, error=WRITE_UNCERTAIN)
                 except HTTPResponseError as exc:
                     if exc.status not in RETRYABLE_STATUSES or attempt >= MAX_INSERT_RETRIES:
-                        return BatchResult(filename="", status="failed", data=item, error=str(exc))
+                        # A 5xx (502/503/504 after every retry, or any other) may still
+                        # have been applied; a 4xx — 429 included — was refused.
+                        uncertain = exc.status >= 500
+                        return BatchResult(filename="", status="failed", data=item,
+                                           error=WRITE_UNCERTAIN if uncertain else str(exc))
                     delay = _retry_delay(attempt, exc.headers)
                     logger.warning(
                         "Notion page create failed with %s; retry %d/%d in %.2fs",
@@ -349,10 +356,35 @@ class NotionStorageService(StorageStrategy):
         schema = await self._ensure_properties()
         tasks = [self._insert_one(item, schema) for item in items]
         results = await asyncio.gather(*tasks)
-        # Partial failures stay per-item; a write where nothing landed is a storage failure.
+        # Partial failures stay per-item; a write where nothing landed is a storage failure,
+        # and an uncertain one when any of it may have landed.
         if results and all(r.status == "failed" for r in results):
+            if any(r.error == WRITE_UNCERTAIN for r in results):
+                raise StorageWriteUncertainError("Notion did not confirm the write")
             raise StorageWriteError(results[0].error or "Notion write failed")
         return results
+
+    async def find_by_entry_id(self, entry_id: str) -> Optional[ExpenseData]:
+        """The page whose "Sati ID" holds this entry id, or None.
+
+        A database without the property has never stored an entry id, so nothing
+        written with one can be in it.
+        """
+        schema = await self._schema()
+        property_id = schema.id_of("entry_id")
+        if property_id is None:
+            return None
+        async with self.semaphore:
+            response = await self._call(self.client.data_sources.query(
+                data_source_id=await self._ensure_data_source_id(),
+                filter={"property": property_id, "rich_text": {"equals": entry_id}},
+                page_size=1,
+            ))
+        for page in response.get("results", []):
+            record = parse_notion_page(page, schema)
+            if record is not None:
+                return record
+        return None
 
     async def record_url(self, record: ExpenseData) -> Optional[str]:
         # The page is the record; without an id (a row read before ids existed) fall back to the database.

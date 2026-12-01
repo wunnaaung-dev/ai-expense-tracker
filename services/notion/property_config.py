@@ -19,11 +19,12 @@ EXPENSE_DB_SCHEMA: Dict[str, Dict[str, Any]] = {
     "Category": {"select": {}},
     "Currency": {"select": {"options": [{"name": code} for code in CURRENCIES]}},
     "Type": {"select": {"options": [{"name": value} for value in TYPE_VALUES]}},
+    "Sati ID": {"rich_text": {}},
 }
 # The schema to create each field's property with.
 PROPERTY_SCHEMA_BY_FIELD: Dict[str, Dict[str, Any]] = {f.name: EXPENSE_DB_SCHEMA[f.default_name] for f in FIELDS}
 # Optional fields that databases lacking them (older ones, or deleted by the user) get on their next write.
-BACKFILL_FIELDS = ("category", "currency", "type")
+BACKFILL_FIELDS = ("category", "currency", "type", "entry_id")
 
 # ExpenseData field -> how to encode its value as a Notion property value.
 ENCODERS: Dict[str, Callable[[ExpenseData], Any]] = {
@@ -33,6 +34,7 @@ ENCODERS: Dict[str, Callable[[ExpenseData], Any]] = {
     "category": lambda item: {"select": {"name": item.category}},
     "currency": lambda item: {"select": {"name": item.currency or DEFAULT_CURRENCY}},
     "type": lambda item: {"select": {"name": item.type}},
+    "entry_id": lambda item: {"rich_text": [{"text": {"content": item.id}}] if item.id else []},
 }
 
 

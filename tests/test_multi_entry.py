@@ -633,3 +633,184 @@ async def test_pending_claims_are_not_reported_as_already_saved(db):
     # Extract and import preview run normally for h1; save/commit checks storage.
     assert await checker.exists("h1") is False
     assert await checker.exists_many(["h1", "h2"]) == {"h2"}
+
+
+# --- client_id: retry-safe saves without a slip (M4) ----------------------------------------
+
+from services.dedup.pending import resolve_pending  # noqa: E402
+from services.storage.errors import WRITE_UNCERTAIN, RecordNotFoundError  # noqa: E402
+
+
+def manual_entry(client_id=None, amount=120, **overrides):
+    return slip_entry(None, amount=amount, source="manual", client_id=client_id, **overrides)
+
+
+async def test_a_retried_save_that_landed_is_replayed_not_written_twice(db):
+    user = await signed_in_user(db)
+    storage = LinkStorage()
+    client_id = uuid.uuid4()
+
+    first = await wired_entry_service(db, user).save(manual_entry(client_id), storage)
+    again = await wired_entry_service(db, user).save(manual_entry(client_id), storage)
+
+    assert len(storage.saved) == 1
+    assert (first.replayed, again.replayed) == (False, True)
+    assert again.entry.id == first.entry.id == str(client_id)  # written with the client's id
+    assert again.storage_url == first.storage_url
+
+
+async def test_a_retried_batch_replays_what_landed_and_writes_the_rest(db):
+    user = await signed_in_user(db)
+    storage = LinkStorage()
+    saved_id, new_id = uuid.uuid4(), uuid.uuid4()
+    await wired_entry_service(db, user).save_many([manual_entry(saved_id)], storage)
+
+    response = await wired_entry_service(db, user).save_many(
+        [manual_entry(saved_id), manual_entry(new_id, amount=50)], storage
+    )
+
+    assert [(r.status, r.replayed) for r in response.results] == [("success", True), ("success", False)]
+    assert [record.id for record in storage.saved] == [str(saved_id), str(new_id)]
+
+
+async def test_a_replay_alone_writes_nothing_but_refreshes_the_cache(db):
+    user = await signed_in_user(db)
+    storage = LinkStorage()
+    client_id = uuid.uuid4()
+    await wired_entry_service(db, user).save(manual_entry(client_id), storage)
+    seed_cache(user.id)
+    writes = len(storage.saved)
+
+    response = await wired_entry_service(db, user).save_many([manual_entry(client_id)], storage)
+
+    assert response.results[0].replayed and len(storage.saved) == writes
+    assert user.id not in record_cache._records
+
+
+async def test_retry_after_an_uncertain_save_that_landed_is_replayed(db):
+    user = await signed_in_user(db)
+    storage = UncertainOnceStorage(landed=True)
+    client_id = uuid.uuid4()
+    with pytest.raises(StorageWriteUncertainError):
+        await wired_entry_service(db, user).save(manual_entry(client_id), storage)
+    assert await claim_rows(db, user.id) == {f"entry:{client_id}": (True, str(client_id))}
+
+    response = await wired_entry_service(db, user).save(manual_entry(client_id), storage)
+
+    assert response.replayed and len(storage.saved) == 1
+    assert await claim_rows(db, user.id) == {f"entry:{client_id}": (False, None)}
+
+
+async def test_retry_after_an_uncertain_save_that_did_not_land_writes_it_once(db):
+    user = await signed_in_user(db)
+    storage = UncertainOnceStorage(landed=False)
+    client_id = uuid.uuid4()
+    with pytest.raises(StorageWriteUncertainError):
+        await wired_entry_service(db, user).save(manual_entry(client_id), storage)
+
+    response = await wired_entry_service(db, user).save(manual_entry(client_id), storage)
+
+    assert not response.replayed and len(storage.saved) == 1
+    assert storage.saved[0].id == str(client_id)
+
+
+async def test_a_failed_save_gives_the_client_id_back(db):
+    user = await signed_in_user(db)
+    client_id = uuid.uuid4()
+    with pytest.raises(StorageWriteError):
+        await wired_entry_service(db, user).save_many([manual_entry(client_id)], AllFailStorage())
+    assert await claim_rows(db, user.id) == {}
+
+    storage = LinkStorage()
+    response = await wired_entry_service(db, user).save(manual_entry(client_id), storage)
+    assert not response.replayed and len(storage.saved) == 1
+
+
+async def test_a_partly_uncertain_batch_keeps_only_that_items_claim_pending(db):
+    user = await signed_in_user(db)
+    lost, landed = uuid.uuid4(), uuid.uuid4()
+
+    class FirstUncertain(LinkStorage):
+        async def insert_many(self, items):
+            rest = await super().insert_many(items[1:])
+            return [BatchResult(filename="", status="failed", data=items[0], error=WRITE_UNCERTAIN)] + rest
+
+    response = await wired_entry_service(db, user).save_many(
+        [manual_entry(lost), manual_entry(landed, amount=50)], FirstUncertain()
+    )
+
+    assert [(r.status, r.error) for r in response.results] == [("failed", WRITE_UNCERTAIN), ("success", None)]
+    assert await claim_rows(db, user.id) == {
+        f"entry:{lost}": (True, str(lost)),
+        f"entry:{landed}": (False, None),
+    }
+
+
+async def test_a_duplicate_slip_gives_its_client_id_claim_back(db):
+    user = await signed_in_user(db)
+    await DuplicateChecker(db, user.id).claim("h1")  # saved earlier from another tab
+    client_id = uuid.uuid4()
+
+    with pytest.raises(DuplicateEntryError):
+        await wired_entry_service(db, user).save(slip_entry("h1", client_id=client_id), LinkStorage())
+
+    assert await claim_rows(db, user.id) == {"h1": (False, None)}
+
+
+async def test_saves_without_a_client_id_claim_nothing():
+    dedup = FakeDedup()
+    service, _, _ = entry_service(FakeExtractor(None), dedup=dedup)
+    storage = LinkStorage()
+
+    await service.save(manual_entry(), storage)
+    await service.save(manual_entry(), storage)
+
+    assert len(storage.saved) == 2 and dedup.hashes == set()  # not retry-safe, as before
+
+
+def test_the_same_client_id_twice_in_one_batch_is_refused():
+    client_id = uuid.uuid4()
+    with pytest.raises(ValidationError, match="client_id"):
+        EntryBatchCreate(entries=[manual_entry(client_id), manual_entry(client_id, amount=50)])
+
+
+async def test_a_pending_claim_is_settled_by_entry_id_not_by_record_id(db):
+    # Notion addresses pages by page id; the id the write was sent with lives in "Sati ID".
+    user = await signed_in_user(db)
+    checker = DuplicateChecker(db, user.id)
+    await checker.claim("h1")
+    await checker.mark_pending({"h1": "sent-id"})
+
+    class NotionLike(LinkStorage):
+        async def get_one(self, record_id):
+            raise RecordNotFoundError(record_id)  # "sent-id" is no page id
+
+        async def find_by_entry_id(self, entry_id):
+            return slip_entry("h1") if entry_id == "sent-id" else None
+
+    assert await resolve_pending(checker, NotionLike(), ["h1"]) == set()  # landed: stays a duplicate
+    assert await claim_rows(db, user.id) == {"h1": (False, None)}
+
+
+def test_client_id_over_http_replays_a_retried_save(http):
+    client, storage = http
+    body = {"type": "expense", "amount": 80, "currency": "MMK", "date": "2026-11-12", "category": "Food",
+            "description": "Tea", "payment_channel": "Cash", "source": "manual",
+            "client_id": "9b2f6c1e-2d4a-4f0e-9c1a-3b5e7d9f1a2c"}
+
+    first = client.post("/api/v1/entries", json=body)
+    retry = client.post("/api/v1/entries", json=body)
+
+    assert (first.status_code, retry.status_code) == (201, 201)
+    assert (first.json()["replayed"], retry.json()["replayed"]) == (False, True)
+    assert retry.json()["entry"]["id"] == body["client_id"]
+    assert len(storage.saved) == 1
+
+    batch = client.post("/api/v1/entries/batch", json={"entries": [body]})
+    assert batch.status_code == 201
+    assert batch.json()["results"][0] | {"storage_url": None} == {
+        "status": "success", "entry": retry.json()["entry"], "storage_url": None, "error": None, "replayed": True,
+    }
+    assert len(storage.saved) == 1
+
+    assert client.post("/api/v1/entries", json={**body, "client_id": "not-a-uuid"}).status_code == 422

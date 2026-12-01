@@ -27,7 +27,7 @@ from services.importer.parser import as_text, parse_file
 from services.importer.rows import apply_dedup, build_rows, detect_date_order, prepare_rows, summarize
 from services.storage.abstract_storage_strategy import StorageStrategy
 from services.dedup.pending import resolve_pending
-from services.storage.errors import StorageWriteError, StorageWriteUncertainError
+from services.storage.errors import WRITE_UNCERTAIN, StorageWriteError, StorageWriteUncertainError
 
 logger = logging.getLogger(__name__)
 
@@ -227,10 +227,21 @@ class ImportService:
                 await self._release(sorted(claimed))
                 raise
 
-            # The rows that didn't land must stay importable.
+            # The rows that didn't land must stay importable; a row that may have
+            # landed (Notion timeout) keeps its claim pending for the retried chunk.
             await self._release([
-                hashes[index] for index, result in zip(submitted, results) if result.status != "success"
+                hashes[index] for index, result in zip(submitted, results)
+                if result.status != "success" and result.error != WRITE_UNCERTAIN
             ])
+            uncertain = {
+                hashes[index]: item.id for index, item, result in zip(submitted, items, results)
+                if result.status != "success" and result.error == WRITE_UNCERTAIN
+            }
+            if uncertain:
+                try:
+                    await self.dedup.mark_pending(uncertain)
+                except Exception:
+                    logger.exception("Failed to mark import row hashes pending; they stay claimed")
 
             if any(result.status == "success" for result in results) and self.on_saved:
                 try:

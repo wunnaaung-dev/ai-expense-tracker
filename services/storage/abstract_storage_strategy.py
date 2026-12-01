@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from datetime import date
 from typing import Any, Dict, List, Optional
 from schemas.expense import EntryFilter, ExpenseData, BatchResult
+from services.storage.errors import RecordNotFoundError
 from services.insights.summary import SummaryRow, SummaryTotals, reduce_summary
 
 class StorageStrategy(ABC):
@@ -34,6 +35,18 @@ class StorageStrategy(ABC):
     async def delete(self, record_id: str) -> None:
         """Remove one record. Raises RecordNotFoundError when no record carries the id."""
         ...
+
+    async def find_by_entry_id(self, entry_id: str) -> Optional[ExpenseData]:
+        """The record written with this entry id (the id chosen before the write), or None.
+
+        Settles retries: a pending claim or a replayed `client_id` asks whether that
+        write landed. Where the entry id is the record id (Sheets, test fakes) this is
+        get_one; Notion keeps it in its own property and overrides this.
+        """
+        try:
+            return await self.get_one(entry_id)
+        except RecordNotFoundError:
+            return None
 
     async def get_summary(self, date_from: date, date_to: date) -> SummaryTotals:
         """Income/expense totals per currency over [date_from, date_to].

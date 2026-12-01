@@ -31,6 +31,10 @@ FIELDS: Tuple[NotionField, ...] = (
     NotionField("category", "Category", "select", False),
     NotionField("currency", "Currency", "select", False),
     NotionField("type", "Type", "select", False),
+    # The entry id chosen before the write (the client's `client_id`, or one we
+    # pick): how a retry finds out whether a write landed. Matched by name only,
+    # never by type — any user text column could look like it.
+    NotionField("entry_id", "Sati ID", "rich_text", False),
 )
 FIELDS_BY_NAME: Dict[str, NotionField] = {f.name: f for f in FIELDS}
 

@@ -3,7 +3,6 @@ import logging
 from typing import Iterable, Set
 
 from services.storage.abstract_storage_strategy import StorageStrategy
-from services.storage.errors import RecordNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -11,7 +10,8 @@ logger = logging.getLogger(__name__)
 async def resolve_pending(dedup, storage: StorageStrategy, conflicts: Iterable[str]) -> Set[str]:
     """The conflicting hashes this request may write after all.
 
-    For each pending claim, storage is asked for the record it was sent with:
+    For each pending claim, storage is asked for the record it was sent with (by
+    the entry id chosen before the write — on Notion that is not the page id):
     found means it landed, so the claim is confirmed and stays a duplicate; not
     found means it never landed, so this request takes the claim over. Any other
     storage error propagates (a typed 5xx) and the claim stays pending.
@@ -23,9 +23,7 @@ async def resolve_pending(dedup, storage: StorageStrategy, conflicts: Iterable[s
     taken: Set[str] = set()
     landed = []
     for file_hash, record_id in pending.items():
-        try:
-            await storage.get_one(record_id)
-        except RecordNotFoundError:
+        if await storage.find_by_entry_id(record_id) is None:
             if await dedup.take_over(file_hash, record_id):
                 taken.add(file_hash)
             continue
