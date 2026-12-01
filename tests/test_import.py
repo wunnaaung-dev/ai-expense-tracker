@@ -31,7 +31,7 @@ from services.importer.mapping import (
     resolve_type,
 )
 from services.importer.parser import MAX_IMPORT_ROWS, extension_of, parse_file
-from services.importer.rows import detect_date_order, parse_amount
+from services.importer.rows import column_decimal, detect_date_order, parse_amount
 from services.storage import record_cache
 from services.storage.abstract_storage_strategy import StorageStrategy
 from services.storage.errors import RecordNotFoundError, StorageNotReadyError, StorageWriteError
@@ -869,6 +869,67 @@ def test_amount_cells_become_signed_numbers_with_a_currency_signal():
     assert parse_amount("0") == (None, None)  # zero is not an amount
     assert parse_amount(None) == (None, None)
     assert parse_amount(0) == (None, None)
+
+
+def test_the_last_separator_with_one_or_two_digits_is_the_decimal():
+    assert parse_amount("12,50") == (12.5, None)
+    assert parse_amount("1.234,56") == (1234.56, None)
+    assert parse_amount("1,234.56") == (1234.56, None)
+    assert parse_amount("1 234,5") == (1234.5, None)
+    assert parse_amount("1,234,567") == (1234567.0, None)  # a repeated separator is thousands
+    assert parse_amount("1.234.567") == (1234567.0, None)
+    assert parse_amount("5000 Ks.") == (5000.0, "MMK")  # the trailing dot is the currency's
+
+
+def test_a_lone_separator_before_three_digits_follows_the_column():
+    assert parse_amount("1,234") == (1234.0, None)  # no hint: thousands
+    assert parse_amount("1,234", decimal=",") == (1.234, None)
+    assert parse_amount("1.234", decimal=".") == (1.234, None)
+    assert parse_amount("1.234", decimal=",") == (1234.0, None)
+    assert column_decimal(["1,234", "12,50", "7,5"]) == ","
+    assert column_decimal(["1,234", "1,234,567", "12.50"]) == "."
+    assert column_decimal(["1,234", "12,50", "12.50"]) is None  # a tie decides nothing
+    assert column_decimal(["1,234", 99.5, None]) is None
+
+
+def test_only_an_outer_minus_or_parentheses_make_an_amount_negative():
+    assert parse_amount("-50") == (-50.0, None)
+    assert parse_amount("50-") == (-50.0, None)
+    assert parse_amount("(50)") == (-50.0, None)
+    assert parse_amount("-฿50") == (-50.0, "THB")
+    assert parse_amount("100-200") == (None, None)
+    assert parse_amount("(50") == (None, None)
+
+
+def test_an_ambiguous_amount_follows_the_column_majority(client):
+    http, _, _ = client
+    content = csv_text(
+        ("Date", "Amount", "Description"),
+        ("05/11/2025", "1.234", "Rent"),
+        ("05/11/2025", '"12,50"', "Lunch"),
+        ("05/11/2025", '"7,5"', "Tea"),
+    )
+    rows = preview(http, content).json()["rows"]
+    # The column writes decimals with a comma, so `1.234` is a thousand.
+    assert [row["draft"]["amount"] for row in rows] == [1234.0, 12.5, 7.5]
+    assert [row["status"] for row in rows] == ["valid"] * 3
+
+
+def test_an_ambiguous_amount_with_no_majority_reads_as_thousands_with_a_warning(client):
+    http, _, _ = client
+    content = csv_text(
+        ("Date", "Amount", "Description"),
+        ("05/11/2025", '"1,234"', "Rent"),
+        ("05/11/2025", "80", "Lunch"),
+        ("05/11/2025", "100-200", "Range"),
+    )
+    rows = preview(http, content).json()["rows"]
+    assert rows[0]["draft"]["amount"] == 1234.0
+    assert rows[0]["status"] == "warning"
+    assert rows[0]["issues"][0]["code"] == "amount_ambiguous"
+    assert rows[1]["status"] == "valid"
+    assert rows[2]["status"] == "error"
+    assert rows[2]["issues"][0]["code"] == "amount_invalid"
 
 
 # --- commit: the real DuplicateChecker (H6) -------------------------------------------

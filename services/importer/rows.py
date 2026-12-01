@@ -75,6 +75,8 @@ class RowContext:
     default_channel: str
     date_order: DateOrder
     today: date
+    # The amount column's decimal separator by majority; settles `1,234` cells.
+    amount_decimal: Optional[str] = None
 
 
 @dataclass
@@ -122,14 +124,19 @@ def prepare_rows(
     Returns the prepared rows plus the unique unresolved category values per
     entry type, in first-seen order (the service caps how many go to the AI).
     """
+    columns = {name: index for name, index in mapping.columns.items() if index is not None}
+    amount_index = columns.get("amount")
     ctx = RowContext(
         headers=parsed.headers,
-        columns={name: index for name, index in mapping.columns.items() if index is not None},
+        columns=columns,
         mapping=mapping,
         default_currency=default_currency,
         default_channel=default_channel,
         date_order=mapping.date_order or "DMY",
         today=today,
+        amount_decimal=None if amount_index is None else column_decimal(
+            row.cells[amount_index] for row in parsed.rows if amount_index < len(row.cells)
+        ),
     )
     prepared = [_prepare(ctx, row) for row in parsed.rows]
     return prepared, _unresolved_categories(prepared)
@@ -161,9 +168,14 @@ def _prepare(ctx: RowContext, row: SheetRow) -> PreparedRow:
 
     # amount, still signed: `sign` mode reads the sign before it is normalized away
     if "amount" in ctx.columns:
-        amount, signal = parse_amount(_cell(ctx, row, "amount"))
+        amount, signal, ambiguous = _read_amount(_cell(ctx, row, "amount"), ctx.amount_decimal)
         if amount is None:
             issues.append(_Issue("amount_invalid", "Amount is empty or not a number", "amount"))
+        elif ambiguous:
+            issues.append(
+                _Issue("amount_ambiguous", "Read the separator as thousands; check the amount",
+                       "amount", warning=True)
+            )
     else:
         amount, signal = None, None
         issues.append(_Issue("column_missing", "No amount column is mapped", "amount"))
@@ -523,31 +535,114 @@ def _from_serial(days: float) -> date:
 # --- amounts ----------------------------------------------------------------------
 
 
-def parse_amount(value) -> Tuple[Optional[float], Optional[str]]:
+_AMOUNT_JUNK = re.compile(r"[^\d.,()\-]")
+_AMOUNT_BODY = re.compile(r"^[\d.,]*\d[\d.,]*$")
+
+
+def parse_amount(value, decimal: Optional[str] = None) -> Tuple[Optional[float], Optional[str]]:
     """(signed amount, currency signal found in the text), None when unusable.
 
     0, empty and unparseable all return None: the caller turns that into an
-    `amount_invalid` error. Parentheses and a minus make it negative; the sign
-    rules (type_mode) run after this.
+    `amount_invalid` error. Parentheses or a leading/trailing minus make it
+    negative; the sign rules (type_mode) run after this. `decimal` settles an
+    ambiguous `1,234` (see `_read_amount`).
+    """
+    amount, signal, _ = _read_amount(value, decimal)
+    return amount, signal
+
+
+def _read_amount(value, decimal: Optional[str]) -> Tuple[Optional[float], Optional[str], bool]:
+    """parse_amount plus whether the separator was a guess.
+
+    The decimal separator is the last `,`/`.` when 1–2 digits follow it; when
+    both appear, the last one is the decimal. One separator followed by exactly
+    3 digits (`1,234`, `1.234`) is ambiguous: `decimal` (the column majority)
+    decides, else it reads as thousands and the third value is True.
     """
     if value is None or isinstance(value, bool):
-        return None, None
+        return None, None, False
     if isinstance(value, (int, float)):
         amount = float(value)
-        return (amount, None) if amount else (None, None)
+        return (amount if amount else None), None, False
 
     text = str(value).strip()
     if not text:
-        return None, None
+        return None, None, False
     signal = detect_currency(text)
-    negative = (text.startswith("(") and text.endswith(")")) or "-" in text
-    # Everything that isn't a digit or a dot goes: currency words, symbols,
-    # thousands separators, parentheses and the sign itself.
-    cleaned = re.sub(r"[^\d.]", "", text)
+    # Currency words, symbols and spaces go; separators, the sign and parentheses stay.
+    core = _AMOUNT_JUNK.sub("", text).rstrip(".,")
+    negative = False
+    if core.startswith("(") and core.endswith(")"):
+        negative, core = True, core[1:-1]
+    if core.startswith("-"):
+        negative, core = True, core[1:]
+    elif core.endswith("-"):
+        negative, core = True, core[:-1]
+    if not _AMOUNT_BODY.match(core):
+        return None, signal, False  # a minus or parenthesis inside: `100-200`
+
+    separator, ambiguous = _decimal_separator(core)
+    if ambiguous and decimal is not None:
+        # The column decides: its decimal stays one, the other char is thousands.
+        separator, ambiguous = (separator if separator == decimal else None), False
+    elif ambiguous:
+        separator = None  # no majority: thousands, flagged
+    if separator is None:
+        number = core.replace(",", "").replace(".", "")
+    else:
+        whole, _, fraction = core.rpartition(separator)
+        number = whole.replace(",", "").replace(".", "") + "." + fraction
     try:
-        amount = float(cleaned)
+        amount = float(number)
     except ValueError:
-        return None, signal
+        return None, signal, False
     if not amount:
-        return None, signal
-    return (-amount if negative else amount), signal
+        return None, signal, False
+    return (-amount if negative else amount), signal, ambiguous
+
+
+def _decimal_separator(core: str) -> Tuple[Optional[str], bool]:
+    """(the decimal separator or None, ambiguous) for digits and `,`/`.` only."""
+    last = max(core.rfind(","), core.rfind("."))
+    if last < 0:
+        return None, False
+    char = core[last]
+    if "," in core and "." in core:
+        return char, False
+    if core.count(char) > 1:
+        return None, False  # 1,234,567: repeated, so thousands
+    if len(core) - last - 1 == 3:
+        return char, True  # 1,234 or 1.234
+    return char, False
+
+
+def amount_decimal_hint(value) -> Optional[str]:
+    """Which character this cell proves is the decimal separator, if any.
+
+    Only unambiguous cells count: `12,50` says `,`, and `1,234,567` says `.`
+    (a repeated separator is the thousands one).
+    """
+    if not isinstance(value, str):
+        return None
+    core = _AMOUNT_JUNK.sub("", value).strip("()-").rstrip(".,")
+    separator, ambiguous = _decimal_separator(core)
+    if ambiguous:
+        return None
+    if separator is not None:
+        return separator
+    for char, other in ((",", "."), (".", ",")):
+        if core.count(char) > 1:
+            return other
+    return None
+
+
+def column_decimal(values) -> Optional[str]:
+    """The decimal separator most of a column's unambiguous cells use; None on a tie."""
+    counts = {",": 0, ".": 0}
+    for value in values:
+        hint = amount_decimal_hint(value)
+        if hint:
+            counts[hint] += 1
+    if counts[","] == counts["."]:
+        return None
+    return "," if counts[","] > counts["."] else "."
