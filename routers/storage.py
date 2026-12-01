@@ -67,8 +67,9 @@ async def connect_notion(
     current_user: User = Depends(get_current_user),
     service: StorageConfigService = Depends(get_storage_config_service),
 ):
+    # The token is checked, then the database is reused or created like the OAuth setup.
     try:
-        return await service.connect_notion(current_user.id, body.token)
+        result = await service.connect_notion(current_user.id, body.token)
     except InvalidNotionTokenError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -84,6 +85,10 @@ async def connect_notion(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         )
+    if result in _PROVISION_ERRORS:
+        status_code, code = _PROVISION_ERRORS[result]
+        return JSONResponse(status_code=status_code, content={"code": code, "status": result})
+    return await service.get_status(current_user.id)
 
 
 @router.get("/storage/notion/pages", response_model=list[NotionPage])

@@ -1,6 +1,8 @@
-from datetime import datetime, timezone
+from typing import Optional
 
-from notion_client import APIResponseError, AsyncClient
+import httpx
+from notion_client import APIResponseError
+from notion_client.errors import HTTPResponseError, RequestTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from constants.storage_status import STATUS_NONE, STATUS_READY
@@ -10,13 +12,11 @@ from models.users import User
 from schemas.storage import StorageStatusResponse, StorageSwitchResponse
 from services.notion.notion_storage_service import (
     NoSharedNotionPageError,
-    NotionStorageService,
-    create_expense_database,
-    find_parent_page_id,
+    classify_notion_error,
     is_invalid_token_error,
-    is_not_found_error,
 )
-from services.storage.errors import StorageIsDefaultError, StorageNotReadyError, StoragePermissionError
+from services.notion.provisioning import NotionProvisioningService
+from services.storage.errors import StorageIsDefaultError, StorageNotReadyError
 from services.storage.user_storage import NOTION_PROVIDER, get_notion_config, get_storage_config
 
 
@@ -29,8 +29,9 @@ class NotionSetupError(Exception):
 
 
 class StorageConfigService:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, notion_provisioning: Optional[NotionProvisioningService] = None):
         self.db = db
+        self.notion_provisioning = notion_provisioning
 
     async def get_status(self, user_id: int) -> StorageStatusResponse:
         config = await get_notion_config(self.db, user_id)
@@ -66,36 +67,32 @@ class StorageConfigService:
             ),
         )
 
-    async def connect_notion(self, user_id: int, token: str) -> StorageStatusResponse:
-        config = await get_notion_config(self.db, user_id)
-        database_id = await self._resolve_database_id(token, config)
-        encrypted = encrypt_credentials({"access_token": token})
+    async def connect_notion(self, user_id: int, token: str) -> str:
+        """Store a pasted integration token, then set the database up the way OAuth users do.
 
-        now = datetime.now(timezone.utc)
+        Returns `ready`, or `provisioning` while another setup holds the lease. The
+        token is checked first, so a bad one never replaces a working one. A stored
+        database is reused while it exists and replaced only when it is gone; an
+        outage or 429 propagates as its typed 503 and creates nothing.
+        """
+        if self.notion_provisioning is None:
+            raise RuntimeError("connect_notion needs the Notion provisioning service")
+        await _translated(self.notion_provisioning.verify_token(token))
+
+        config = await get_notion_config(self.db, user_id)
+        encrypted = encrypt_credentials({"access_token": token})
         if config:
             config.encrypted_credentials = encrypted
-            config.target_id = database_id
-            config.connected_at = now
         else:
             config = UserStorageConfig(
                 user_id=user_id,
                 provider=NOTION_PROVIDER,
                 encrypted_credentials=encrypted,
-                target_id=database_id,
+                storage_status=STATUS_NONE,
             )
             self.db.add(config)
-        config.storage_status = STATUS_READY
-        config.status_changed_at = now
-
         await self.db.commit()
-        await self.db.refresh(config)
-        return StorageStatusResponse(
-            connected=True,
-            provider=config.provider,
-            target_id=config.target_id,
-            connected_at=config.connected_at,
-            status=config.storage_status,
-        )
+        return await _translated(self.notion_provisioning.setup(config))
 
     async def disconnect_notion(self, user: User) -> None:
         # Refused while Notion is the default: deleting the row would leave every
@@ -108,46 +105,21 @@ class StorageConfigService:
             await self.db.delete(config)
             await self.db.commit()
 
-    async def _resolve_database_id(
-        self,
-        token: str,
-        config: UserStorageConfig | None,
-    ) -> str:
-        if config and config.target_id:
-            try:
-                service = NotionStorageService(token=token, database_id=config.target_id)
-                await service.verify_access()
-                return service.database_id
-            except StoragePermissionError as exc:
-                raise InvalidNotionTokenError("Invalid Notion token") from exc
-            except APIResponseError as exc:
-                # Only a database that is really gone is replaced. Anything else (an
-                # outage, a 429) propagates as its typed error: creating a new database
-                # on a blip would repoint target_id and hide the user's history.
-                if not is_not_found_error(exc):
-                    raise
 
-        return await self._create_and_verify_database(token)
-
-    async def _create_and_verify_database(self, token: str) -> str:
-        client = AsyncClient(auth=token)
-        try:
-            parent_page_id = await find_parent_page_id(client)
-            database_id = await create_expense_database(client, parent_page_id)
-            service = NotionStorageService(token=token, database_id=database_id)
-            await service.verify_access()
-            return service.database_id
-        except NoSharedNotionPageError:
-            raise
-        except StoragePermissionError as exc:  # verify_access types a revoked token
+async def _translated(awaitable):
+    """A Notion setup call, with its failures in the shape PUT /storage/notion answers."""
+    try:
+        return await awaitable
+    except NoSharedNotionPageError:
+        raise
+    except (HTTPResponseError, RequestTimeoutError, httpx.TransportError) as exc:
+        if isinstance(exc, APIResponseError) and is_invalid_token_error(exc):
             raise InvalidNotionTokenError("Invalid Notion token") from exc
-        except APIResponseError as exc:
-            if is_invalid_token_error(exc):
-                raise InvalidNotionTokenError("Invalid Notion token") from exc
-            raise NotionSetupError(
-                "Could not create Notion database. Share a page with the integration."
-            ) from exc
-        except Exception as exc:
-            raise NotionSetupError(
-                "Could not create Notion database. Share a page with the integration."
-            ) from exc
+        typed = classify_notion_error(exc, writing=False)
+        if typed is not None:
+            raise typed from exc  # 503 storage_read_failed / rate_limited
+        raise NotionSetupError(
+            "Could not create Notion database. Share a page with the integration."
+        ) from exc
+    except RuntimeError as exc:  # a created database without a data source
+        raise NotionSetupError(str(exc)) from exc

@@ -101,7 +101,7 @@ def is_not_found_error(exc: APIResponseError) -> bool:
     return exc.code == APIErrorCode.ObjectNotFound
 
 
-def _classify(exc: Exception, writing: bool) -> Exception | None:
+def classify_notion_error(exc: Exception, writing: bool) -> Exception | None:
     """The typed storage error for a failed Notion call, or None to let it propagate.
 
     Not-found is left to each caller (it means RecordNotFoundError there).
@@ -125,7 +125,7 @@ def _classify(exc: Exception, writing: bool) -> Exception | None:
 async def _api(
     awaitable: Awaitable[Any], writing: bool = False, on_invalid: Optional[Callable[[], None]] = None,
 ) -> Any:
-    """One Notion call, with failures translated by _classify.
+    """One Notion call, with failures translated by classify_notion_error.
 
     `on_invalid` runs on a validation error — usually a property id or name the
     cached schema still has but the database no longer does.
@@ -135,7 +135,7 @@ async def _api(
     except (HTTPResponseError, RequestTimeoutError, httpx.TransportError) as exc:
         if on_invalid and isinstance(exc, APIResponseError) and exc.code == APIErrorCode.ValidationError:
             on_invalid()
-        typed = _classify(exc, writing)
+        typed = classify_notion_error(exc, writing)
         if typed is None:
             raise
         raise typed from exc
@@ -481,7 +481,7 @@ class NotionStorageService(StorageStrategy):
                         continue
                     if isinstance(exc, APIResponseError) and exc.code == APIErrorCode.ValidationError:
                         invalidate_schema(self.database_id)
-                    typed = _classify(exc, writing=False)
+                    typed = classify_notion_error(exc, writing=False)
                     if typed is None:
                         raise
                     raise typed from exc

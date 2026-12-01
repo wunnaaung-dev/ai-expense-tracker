@@ -160,8 +160,9 @@ def get_notion_provisioning_service(
 
 def get_storage_config_service(
     db: AsyncSession = Depends(get_db),
+    notion_provisioning: NotionProvisioningService = Depends(get_notion_provisioning_service),
 ) -> StorageConfigService:
-    return StorageConfigService(db)
+    return StorageConfigService(db, notion_provisioning)
 
 
 async def get_storage_service(

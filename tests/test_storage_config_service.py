@@ -1,55 +1,109 @@
-"""Pasted-token Notion connect: only a database that is really gone is replaced (M2)."""
-from types import SimpleNamespace
+"""Pasted-token Notion connect, routed through the same setup as OAuth (M2, S2).
+
+Only a database that is really gone is replaced; an outage or 429 creates nothing
+and propagates as its typed 503; a bad token is a 400 and never replaces a good one.
+"""
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 from notion_client import APIResponseError
 from notion_client.errors import APIErrorCode, RequestTimeoutError
 
-from services.notion.notion_storage_service import _api
-from services.storage import storage_config_service
+from constants.storage_status import STATUS_FAILED, STATUS_PROVISIONING, STATUS_READY
+from core.crypto import decrypt_credentials, encrypt_credentials
+from models.storage import UserStorageConfig
+from models.users import User
+from services.notion.provisioning import NotionProvisioningService
 from services.storage.errors import StorageRateLimitedError, StorageReadError
-from services.storage.storage_config_service import InvalidNotionTokenError, StorageConfigService
+from services.storage.storage_config_service import (
+    InvalidNotionTokenError,
+    NotionSetupError,
+    StorageConfigService,
+)
+from services.storage.user_storage import get_notion_config
+from tests.test_notion_provisioning import FakeNotion
 
-EXISTING = "11111111-1111-1111-1111-111111111111"
+EXISTING = "db-existing"
 
 
 def api_error(code, status, headers=None):
     return APIResponseError(code, status, "notion says no", httpx.Headers(headers or {}), "")
 
 
-@pytest.fixture
-def resolve(monkeypatch):
-    """Run _resolve_database_id against a stored target whose verify_access raises `exc`."""
-    created = []
+class TokenNotion(FakeNotion):
+    """FakeNotion plus users.me (the token check) and a scriptable retrieve failure."""
 
-    def run(exc):
-        class FakeStorage:
-            def __init__(self, token, database_id):
-                self.database_id = database_id
+    def __init__(self):
+        super().__init__()
+        self.users = self
+        self.me_error: Exception | None = None
+        self.retrieve_error: Exception | None = None
 
-            async def verify_access(self):
-                # Through the real _api, so the error is classified the way production sees it.
-                async def call():
-                    raise exc
-                await _api(call())
+    async def me(self):
+        if self.me_error:
+            raise self.me_error
+        return {"object": "user", "type": "bot"}
 
-        monkeypatch.setattr(storage_config_service, "NotionStorageService", FakeStorage)
-        service = StorageConfigService(db=None)
-
-        async def create(token):
-            created.append(token)
-            return "new-db"
-        service._create_and_verify_database = create
-        return service._resolve_database_id("token", SimpleNamespace(target_id=EXISTING))
-
-    return run, created
+    async def retrieve(self, database_id):
+        if self.retrieve_error:
+            raise self.retrieve_error
+        return await super().retrieve(database_id)
 
 
-async def test_a_deleted_database_is_replaced(resolve):
-    run, created = resolve
-    assert await run(api_error(APIErrorCode.ObjectNotFound, 404)) == "new-db"
-    assert created == ["token"]
+async def setup_user(db, target_id=EXISTING, status=STATUS_READY):
+    user = User(notion_user_id="n1", default_storage_provider="notion")
+    db.add(user)
+    await db.flush()
+    db.add(UserStorageConfig(
+        user_id=user.id, provider="notion",
+        encrypted_credentials=encrypt_credentials({"access_token": "old-token"}),
+        target_id=target_id, storage_status=status,
+        status_changed_at=datetime.now(timezone.utc),
+    ))
+    await db.commit()
+    return user
+
+
+def service_for(db, fake):
+    return StorageConfigService(db, NotionProvisioningService(db, lambda token: fake))
+
+
+async def stored(db, user):
+    config = await get_notion_config(db, user.id)
+    await db.refresh(config)
+    return config
+
+
+async def test_a_stored_database_that_still_exists_is_reused(db):
+    user = await setup_user(db)
+    fake = TokenNotion()
+    fake.databases_by_id[EXISTING] = {"id": EXISTING, "data_sources": [{"id": "ds"}]}
+
+    assert await service_for(db, fake).connect_notion(user.id, "new-token") == STATUS_READY
+
+    config = await stored(db, user)
+    assert (config.target_id, config.storage_status, fake.create_calls) == (EXISTING, STATUS_READY, 0)
+    assert decrypt_credentials(config.encrypted_credentials)["access_token"] == "new-token"
+
+
+async def test_a_deleted_database_is_replaced(db):
+    user = await setup_user(db)
+    fake = TokenNotion()  # EXISTING is unknown: retrieve answers ObjectNotFound
+
+    assert await service_for(db, fake).connect_notion(user.id, "new-token") == STATUS_READY
+
+    config = await stored(db, user)
+    assert (config.target_id, fake.create_calls) == ("db-1", 1)
+
+
+async def test_a_first_connect_creates_the_row_and_the_database(db):
+    user = User(notion_user_id="n2", default_storage_provider="google_sheets")
+    db.add(user)
+    await db.commit()
+
+    assert await service_for(db, TokenNotion()).connect_notion(user.id, "token") == STATUS_READY
+    assert (await stored(db, user)).target_id == "db-1"
 
 
 @pytest.mark.parametrize("exc, typed", [
@@ -59,26 +113,106 @@ async def test_a_deleted_database_is_replaced(resolve):
     (httpx.ConnectError("refused"), StorageReadError),
     (api_error(APIErrorCode.RateLimited, 429, {"Retry-After": "3"}), StorageRateLimitedError),
 ], ids=["503", "500", "timeout", "network", "429"])
-async def test_a_transient_failure_never_creates_a_second_database(resolve, exc, typed):
-    run, created = resolve
+async def test_a_transient_failure_never_creates_a_second_database(db, exc, typed):
+    user = await setup_user(db)
+    fake = TokenNotion()
+    fake.retrieve_error = exc
+
     with pytest.raises(typed):
-        await run(exc)
-    assert created == []
+        await service_for(db, fake).connect_notion(user.id, "new-token")
 
-
-async def test_another_notion_error_propagates_without_creating(resolve):
-    run, created = resolve
-    with pytest.raises(APIResponseError):
-        await run(api_error(APIErrorCode.ValidationError, 400))
-    assert created == []
+    config = await stored(db, user)
+    assert fake.create_calls == 0
+    assert (config.target_id, config.storage_status) == (EXISTING, STATUS_READY)  # untouched
 
 
 @pytest.mark.parametrize("code, status", [
     (APIErrorCode.Unauthorized, 401),
     (APIErrorCode.RestrictedResource, 403),
 ])
-async def test_a_revoked_token_is_reported_as_invalid(resolve, code, status):
-    run, created = resolve
+async def test_a_bad_token_is_refused_and_never_replaces_the_stored_one(db, code, status):
+    user = await setup_user(db)
+    fake = TokenNotion()
+    fake.me_error = api_error(code, status)
+
     with pytest.raises(InvalidNotionTokenError):
-        await run(api_error(code, status))
-    assert created == []
+        await service_for(db, fake).connect_notion(user.id, "bad-token")
+
+    config = await stored(db, user)
+    assert decrypt_credentials(config.encrypted_credentials)["access_token"] == "old-token"
+    assert fake.create_calls == 0
+
+
+async def test_a_setup_already_running_is_reported_as_provisioning(db):
+    user = await setup_user(db, status=STATUS_PROVISIONING)  # a live lease (just started)
+    fake = TokenNotion()  # the stored database is gone, so it would have to create one
+
+    assert await service_for(db, fake).connect_notion(user.id, "new-token") == STATUS_PROVISIONING
+    assert fake.create_calls == 0
+
+
+async def test_a_failure_after_the_lease_gives_it_back_as_failed(db):
+    user = await setup_user(db)
+    fake = TokenNotion()  # the stored database is gone...
+    fake.create_error = api_error(APIErrorCode.ValidationError, 400)  # ...and creating one fails
+
+    with pytest.raises(NotionSetupError):
+        await service_for(db, fake).connect_notion(user.id, "new-token")
+
+    assert (await stored(db, user)).storage_status == STATUS_FAILED  # not stuck in provisioning
+
+
+async def test_an_outage_after_the_lease_is_still_a_typed_503(db):
+    user = await setup_user(db)
+    fake = TokenNotion()
+    fake.create_error = api_error(APIErrorCode.ServiceUnavailable, 503)
+
+    with pytest.raises(StorageReadError):
+        await service_for(db, fake).connect_notion(user.id, "new-token")
+
+    assert (await stored(db, user)).storage_status == STATUS_FAILED
+
+
+async def test_an_expired_lease_is_taken_over(db):
+    user = await setup_user(db, status=STATUS_PROVISIONING)
+    config = await get_notion_config(db, user.id)
+    config.status_changed_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    await db.commit()
+
+    assert await service_for(db, TokenNotion()).connect_notion(user.id, "new-token") == STATUS_READY
+
+
+# --- the route ------------------------------------------------------------------------
+
+from types import SimpleNamespace  # noqa: E402
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from core.dependencies import get_storage_config_service  # noqa: E402
+from core.security import get_current_user  # noqa: E402
+from main import app  # noqa: E402
+
+
+@pytest.mark.parametrize("outcome, status_code, body", [
+    (STATUS_PROVISIONING, 409, {"code": "provisioning_in_progress", "status": STATUS_PROVISIONING}),
+    (InvalidNotionTokenError("bad"), 400, {"detail": "Invalid Notion token"}),
+    (StorageReadError("Notion is down"), 503, None),
+])
+def test_put_notion_maps_each_outcome(outcome, status_code, body):
+    class Service:
+        async def connect_notion(self, user_id, token):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    app.dependency_overrides[get_storage_config_service] = Service
+    try:
+        response = TestClient(app).put("/api/v1/storage/notion", json={"token": "t"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == status_code
+    if body is not None:
+        assert response.json() == body
+    else:
+        assert response.json()["code"] == "storage_read_failed"

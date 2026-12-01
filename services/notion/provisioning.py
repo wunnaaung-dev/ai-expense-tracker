@@ -86,7 +86,7 @@ class NotionProvisioningService:
             return STATUS_NEEDS_PERMISSION
 
         try:
-            return await self._ensure(config, parent_page_id)
+            return await self.setup(config, parent_page_id)
         except NoSharedNotionPageError as exc:
             logger.warning("Notion setup for user %s needs a shared page: %s", user_id, exc)
             await reset_and_set_status(self.db, config, STATUS_NEEDS_PERMISSION)
@@ -102,7 +102,15 @@ class NotionProvisioningService:
             await reset_and_set_status(self.db, config, STATUS_FAILED)
         return config.storage_status
 
-    async def _ensure(self, config: UserStorageConfig, parent_page_id: str | None) -> str:
+    async def setup(self, config: UserStorageConfig, parent_page_id: str | None = None) -> str:
+        """Reuse a usable database or create one; returns `ready`, or `provisioning` while
+        another request holds the lease. Raises on failure (ensure_database turns that
+        into a status; the pasted-token connect into a typed error).
+
+        Only a database that is really gone (ObjectNotFound) is replaced. A failure
+        before the lease leaves the row as it was; one after it gives the lease back
+        as `failed`, so the next attempt isn't locked out for the lease's length.
+        """
         await self.db.refresh(config)
         client = self._client(config)
         # Double-clicks and repeat confirms reuse the database instead of creating another.
@@ -112,18 +120,26 @@ class NotionProvisioningService:
         seen_target_id = config.target_id
         if not await claim_provisioning(self.db, config):
             return STATUS_PROVISIONING
-        # Another request may have finished setup just before we claimed.
-        if config.target_id != seen_target_id and await self._mark_ready_if_usable(client, config):
-            return config.storage_status
+        try:
+            # Another request may have finished setup just before we claimed.
+            if config.target_id != seen_target_id and await self._mark_ready_if_usable(client, config):
+                return config.storage_status
 
-        parent_id = parent_page_id or await find_parent_page_id(client)
-        database_id = await create_expense_database(client, parent_id)
-        if not await self._is_usable(client, database_id):
-            raise RuntimeError(f"Created Notion database {database_id} has no data source")
+            parent_id = parent_page_id or await find_parent_page_id(client)
+            database_id = await create_expense_database(client, parent_id)
+            if not await self._is_usable(client, database_id):
+                raise RuntimeError(f"Created Notion database {database_id} has no data source")
+        except Exception:
+            await reset_and_set_status(self.db, config, STATUS_FAILED)
+            raise
         config.target_id = database_id
         config.connected_at = datetime.now(timezone.utc)
         await set_storage_status(self.db, config, STATUS_READY)
         return config.storage_status
+
+    async def verify_token(self, token: str) -> None:
+        """One cheap call that only a working token answers; raises the client's error otherwise."""
+        await self._client_factory(token).users.me()
 
     async def _mark_ready_if_usable(self, client: AsyncClient, config: UserStorageConfig) -> bool:
         if not config.target_id or not await self._is_usable(client, config.target_id):
