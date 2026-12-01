@@ -16,6 +16,20 @@ def redact(text: str) -> str:
     return _KEY_PARAM.sub(lambda match: match.group(1) + REDACTED, text)
 
 
+def _redact_arg(arg):
+    """Redact one log arg, keeping its type unless it actually carried a key."""
+    if arg is None or isinstance(arg, (bool, int, float)):
+        return arg
+    if isinstance(arg, str):
+        return redact(arg)
+    try:
+        text = str(arg)
+    except Exception:
+        return arg
+    cleaned = redact(text)
+    return cleaned if cleaned != text else arg
+
+
 class RedactingFilter(logging.Filter):
     """Redacts the formatted message and traceback of every record it sees.
 
@@ -24,12 +38,14 @@ class RedactingFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            message = record.getMessage()
-        except Exception:
-            message = str(record.msg)
-        record.msg = redact(message)
-        record.args = None
+        # Redact msg and args in place, never collapse args: uvicorn's AccessFormatter
+        # unpacks record.args as a 5-tuple and crashes on None.
+        if isinstance(record.msg, str):
+            record.msg = redact(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(_redact_arg(arg) for arg in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {key: _redact_arg(value) for key, value in record.args.items()}
         if record.exc_info:
             record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
             record.exc_info = None

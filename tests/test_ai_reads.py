@@ -440,6 +440,29 @@ def test_the_redaction_filter_strips_a_key_from_a_logged_exception():
     assert "RuntimeError" in output
 
 
+def test_the_redaction_filter_keeps_uvicorn_access_log_args():
+    from uvicorn.logging import AccessFormatter
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False))
+    handler.addFilter(RedactingFilter())
+    logger = logging.getLogger("test_ai_reads.access")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        logger.info('%s - "%s %s HTTP/%s" %d', "1.2.3.4:5", "GET", "/api/auth/me", "1.1", 401)
+        logger.info('%s - "%s %s HTTP/%s" %d', "1.2.3.4:5", "GET", f"/x?key={USER_KEY}", "1.1", 200)
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+    lines = stream.getvalue().splitlines()
+    assert lines[0] == '1.2.3.4:5 - "GET /api/auth/me HTTP/1.1" 401 Unauthorized'
+    assert USER_KEY not in lines[1]
+    assert "/x?key=[REDACTED]" in lines[1]
+
+
 async def test_delete_account_removes_trial_counts_and_the_key(db, user):
     await set_used(db, user.id, text=2)
     await save_user_key(db, user.id)

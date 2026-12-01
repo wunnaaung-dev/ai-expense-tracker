@@ -152,8 +152,10 @@ async def callback(
     if outcome == GOOGLE_LOGIN_NEEDS_REFRESH_TOKEN:
         if not reconsent_attempted:
             request.session[_GOOGLE_RECONSENT_FLAG] = True
-            login_url = request.url_for("login").include_query_params(reconsent=1)
-            return RedirectResponse(str(login_url), status_code=status.HTTP_302_FOUND)
+            # Relative on purpose: behind the Vercel rewrite request.base_url is the Render
+            # host, and leaving the frontend host would drop the session cookie.
+            login_path = request.app.url_path_for("login")
+            return RedirectResponse(f"{login_path}?reconsent=1", status_code=status.HTTP_302_FOUND)
         outcome = "needs_permission"
 
     response = _frontend_redirect(status=outcome)

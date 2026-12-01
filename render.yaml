@@ -37,7 +37,10 @@ services:
         sync: false
       - key: GOOGLE_CLIENT_SECRET
         sync: false
-      - key: REDIRECT_URI # https://<render-host>/api/auth/google/callback
+      # The browser reaches this API through the frontend's Vercel rewrite
+      # (https://ai-expense-tracker-frontend-pied.vercel.app/api/* -> Render), so the
+      # OAuth callbacks use the frontend domain: the session/state cookie lives there.
+      - key: REDIRECT_URI # https://ai-expense-tracker-frontend-pied.vercel.app/api/auth/google/callback
         sync: false
 
       # Notion OAuth
@@ -45,11 +48,11 @@ services:
         sync: false
       - key: NOTION_CLIENT_SECRET
         sync: false
-      - key: NOTION_REDIRECT_URI # https://<render-host>/api/auth/notion/callback
+      - key: NOTION_REDIRECT_URI # https://ai-expense-tracker-frontend-pied.vercel.app/api/auth/notion/callback
         sync: false
 
       # Frontend / CORS / cookies
-      - key: FRONTEND_URL # https://... (also makes cookies Secure)
+      - key: FRONTEND_URL # https://ai-expense-tracker-frontend-pied.vercel.app (also makes cookies Secure)
         sync: false
       - key: ALLOWED_ORIGINS # comma-separated
         sync: false
