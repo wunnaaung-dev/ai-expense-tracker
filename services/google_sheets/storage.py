@@ -31,7 +31,7 @@ from services.google_sheets.codec import (
 )
 from services.google_sheets.column_manager import ColumnManager
 from services.google_sheets.layout import DATA_START, ColumnMap, grid_range
-from services.google_sheets.schema import BACKFILL_FIELDS, FIELD_BY_NAME
+from services.google_sheets.schema import BACKFILL_FIELDS, CURRENCY_AMOUNT_FIELDS, FIELD_BY_NAME
 from services.google_sheets.retry import retry_summary_read
 from services.google_sheets.row_manager import RowManager, cell_range
 from services.insights.summary import SummaryRow, SummaryTotals, reduce_summary
@@ -208,6 +208,7 @@ class GoogleSheetsStorage(StorageStrategy):
 
         column_map = await self.resolve_columns(fresh=True)
         row_index = await self._rows.locate(record_id, column_map)
+        changes = await self._with_currency_amounts(record_id, changes, column_map, row_index)
         updates = [
             (cell_range(column_map.sheet_id, row_index, column_map.columns[name]), [[_to_raw(name, value)]])
             for name, value in changes.items()
@@ -234,6 +235,36 @@ class GoogleSheetsStorage(StorageStrategy):
                 }
             }],
         ))
+
+    async def _with_currency_amounts(
+        self, record_id: str, changes: dict[str, Any], column_map: ColumnMap, row_index: int
+    ) -> dict[str, Any]:
+        """`changes` plus the Amount (THB/MMK/USD) cells when amount or currency changes.
+
+        Those columns copy the amount into the column of its currency, so a new
+        amount or currency rewrites all three (the old currency's cell is cleared).
+        The value not being changed is read from the row only when it wasn't sent.
+        """
+        if not ({"amount", "currency"} & changes.keys()):
+            return changes
+        if not any(name in column_map.columns for name in CURRENCY_AMOUNT_FIELDS):
+            return changes  # an older sheet without the per-currency columns
+        amount, currency = changes.get("amount"), changes.get("currency")
+        if amount is None or currency is None:
+            values = await self._call(self.api.get_grid_values(
+                self.spreadsheet_id,
+                grid_range(column_map.sheet_id, rows=(row_index, row_index + 1)),
+            ))
+            current = _parse_row(values[0], column_map.columns) if values else None
+            if current is None:
+                raise RecordNotFoundError(record_id)
+            amount = current.amount if amount is None else amount
+            currency = current.currency if currency is None else currency
+        derived = {
+            field: (amount if currency == field_currency else None)
+            for field, field_currency in CURRENCY_AMOUNT_FIELDS.items()
+        }
+        return {**changes, **derived}
 
     # --- repair ---------------------------------------------------------------------
 

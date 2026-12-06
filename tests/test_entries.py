@@ -479,6 +479,31 @@ async def test_update_changes_only_the_fields_sent():
     assert (storage.saved[0].amount, storage.saved[0].category) == (150, "Transportation")
 
 
+async def test_update_of_amount_or_currency_sends_both():
+    # Sheets rewrites its per-currency amount columns from the pair, so it needs both.
+    service, _, _ = entry_service(FakeExtractor(None))
+    storage = RecordingStorage()
+    record_id = await saved_entry(service, storage, currency="MMK", amount=5000)
+    sent = []
+    original = storage.update
+
+    async def recording_update(rid, changes):
+        sent.append(changes)
+        await original(rid, changes)
+
+    storage.update = recording_update
+
+    await service.update(record_id, EntryUpdate(amount=7000), storage, "expense")
+    await service.update(record_id, EntryUpdate(currency="THB"), storage, "expense")
+    await service.update(record_id, EntryUpdate(description="Dinner"), storage, "expense")
+
+    assert sent == [
+        {"amount": 7000, "currency": "MMK"},
+        {"currency": "THB", "amount": 7000},
+        {"description": "Dinner"},
+    ]
+
+
 async def test_update_rejects_a_record_of_the_other_type():
     # The path names the type: an expense has no identity under /income, so it is
     # simply not found there — and nothing is written.
