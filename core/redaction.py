@@ -5,7 +5,8 @@ Gemini SDK errors can echo the request URL, which may carry `key=...`.
 import logging
 import re
 
-_API_KEY = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
+# Legacy "AIza…" keys and the newer AI Studio "AQ.…" auth keys.
+_API_KEY = re.compile(r"AIza[0-9A-Za-z_\-]{20,}|\bAQ\.[0-9A-Za-z_\-.]{20,}")
 _KEY_PARAM = re.compile(r"([?&]key=)[^&\s\"']+", re.IGNORECASE)
 
 REDACTED = "[REDACTED]"
