@@ -22,8 +22,9 @@ from services.extraction.errors import (
 
 GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 KEY_CHECK_TIMEOUT_SECONDS = 5
-# Gemini keys are "AIza" + 35 characters; a little slack either way.
-_KEY_SHAPE = re.compile(r"AIza[0-9A-Za-z_\-]{26,56}")
+# Legacy Gemini keys are "AIza" + 35 characters (a little slack either way); AI Studio
+# now issues "auth keys" that start with "AQ." instead. Google's check is the real test.
+_KEY_SHAPE = re.compile(r"AIza[0-9A-Za-z_\-]{26,56}|AQ\.[0-9A-Za-z_\-.]{20,256}")
 
 
 async def check_key_with_google(api_key: str, http_client: httpx.AsyncClient) -> None:

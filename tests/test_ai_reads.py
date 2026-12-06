@@ -30,6 +30,7 @@ from services.extraction.gemini_extractor import GeminiExtractor
 
 USER_KEY = "AIzaSyUSERkey0123456789abcdefghijklmnopq"
 OTHER_KEY = "AIzaSyOTHERkey0123456789abcdefghijklmno"
+AQ_KEY = "AQ.Ab8RN6LnewAuthKey0123456789abcdefghijklmnopqrstuvwxyz"
 APP_KEY = "app-key"
 
 TEXT_OK = '{"entries": [{"date": "2026-12-01", "amount": 50, "description": "lunch", "category": "Food"}]}'
@@ -364,7 +365,19 @@ async def test_replacing_a_key_resets_it_to_active(db, user, http):
     assert body["key"]["last4"] == OTHER_KEY[-4:]
 
 
+async def test_put_key_accepts_the_new_aq_auth_key_format(db, user, http):
+    body = http.client.put("/api/v1/ai/key", json={"api_key": AQ_KEY, "consent": True}).json()
+    assert body["mode"] == "own_key"
+    assert body["key"]["last4"] == AQ_KEY[-4:]
+    assert len(http.google.requests) == 1
+
+
+def test_redact_strips_aq_auth_keys():
+    assert "AQ." not in redact(f"failed with key {AQ_KEY} today")
+
+
 @pytest.mark.parametrize("payload, code", [
+    ({"api_key": "AQ.short", "consent": True}, "invalid_key_format"),
     ({"api_key": USER_KEY}, "consent_required"),
     ({"api_key": USER_KEY, "consent": False}, "consent_required"),
     ({"api_key": "sk-not-a-gemini-key-0123456789", "consent": True}, "invalid_key_format"),
