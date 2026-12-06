@@ -180,6 +180,46 @@ async def test_update_names_the_offending_fields_in_the_message(storage):
     assert str(error.value) == "Cannot update fields: ['colour', 'id']"
 
 
+def currency_amounts(row):
+    """The Amount (THB/MMK/USD) cells of one row, blanks as None."""
+    return tuple(row.get(h) or None for h in ("Amount (THB)", "Amount (MMK)", "Amount (USD)"))
+
+
+async def test_update_amount_rewrites_its_currency_column(storage, fake):
+    (record_id,) = await insert(storage, expense("food", 5000, currency="MMK"))
+
+    await storage.update(record_id, {"amount": 7000})  # currency read back from the row
+
+    row = fake.values_by_header()[0]
+    assert row["Amount"] == 7000
+    assert currency_amounts(row) == (None, 7000, None)
+
+
+async def test_update_currency_moves_the_amount_to_the_new_column(storage, fake):
+    (record_id,) = await insert(storage, expense("food", 5000, currency="MMK"))
+
+    await storage.update(record_id, {"currency": "THB"})
+
+    assert currency_amounts(fake.values_by_header()[0]) == (5000, None, None)
+
+
+async def test_update_amount_and_currency_together(storage, fake):
+    (record_id,) = await insert(storage, expense("food", 5000, currency="MMK"))
+
+    await storage.update(record_id, {"amount": 12.5, "currency": "USD"})
+
+    assert currency_amounts(fake.values_by_header()[0]) == (None, None, 12.5)
+
+
+async def test_update_of_other_fields_leaves_currency_columns_alone(storage, fake):
+    (record_id,) = await insert(storage, expense("food", 5000, currency="MMK"))
+    fake.main_tab().set_cell(1, fake.header_index("Amount (MMK)"), 1)  # a user's own edit
+
+    await storage.update(record_id, {"description": "dinner"})
+
+    assert currency_amounts(fake.values_by_header()[0]) == (None, 1, None)
+
+
 # --- user edits ------------------------------------------------------------------
 
 async def test_header_renamed(storage, fake):

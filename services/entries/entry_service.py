@@ -346,6 +346,9 @@ class EntryService:
         merged = existing.model_copy(update=changes)
         _validate_as_entry(merged)
 
+        if {"amount", "currency"} & changes.keys():
+            # Send both: Sheets rewrites its per-currency amount columns from the pair.
+            changes = {**changes, "amount": merged.amount, "currency": merged.currency}
         await storage.update(record_id, changes)
         if self.on_saved:
             self.on_saved()
