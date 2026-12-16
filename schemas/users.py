@@ -20,9 +20,12 @@ class UserOut(BaseModel):
     created_at: datetime
     google_connected: bool
     notion_connected: bool
+    is_demo: bool = False
+    demo_expires_at: Optional[datetime] = None
 
     @classmethod
     def from_user(cls, user: User) -> "UserOut":
+        is_demo = bool(getattr(user, "is_demo", False))
         return cls(
             id=user.id,
             email=user.email,
@@ -35,4 +38,6 @@ class UserOut(BaseModel):
             created_at=user.created_at,
             google_connected=user.google_sub is not None,
             notion_connected=user.notion_user_id is not None,
+            is_demo=is_demo,
+            demo_expires_at=getattr(user, "expires_at", None) if is_demo else None,
         )

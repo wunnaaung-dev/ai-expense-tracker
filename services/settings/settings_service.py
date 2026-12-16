@@ -1,3 +1,5 @@
+from typing import Optional
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.users import User
@@ -7,7 +9,7 @@ from schemas.settings import UserSettings, UserSettingsUpdate
 class SettingsService:
     """The user's entry settings (Settings → Currency & entry defaults)."""
 
-    def __init__(self, db: AsyncSession, user: User):
+    def __init__(self, db: Optional[AsyncSession], user: User):
         self.db = db
         self.user = user
 
@@ -23,5 +25,6 @@ class SettingsService:
         if changed:
             for field, value in changed.items():
                 setattr(self.user, field, value)
-            await self.db.commit()
+            if self.db is not None:
+                await self.db.commit()
         return self.get()

@@ -12,6 +12,12 @@ from services.entries.errors import (
 )
 from core.rate_limit import TooManyRequestsError
 from core.redaction import redact
+from services.demo.errors import (
+    DemoOnlyError,
+    DemoRecordLimitError,
+    DemoRestrictedError,
+    DemoSampleNotFoundError,
+)
 from services.extraction.errors import (
     AiKeyCheckUnavailableError,
     AiKeyFormatError,
@@ -240,6 +246,28 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def import_duplicate_row(request: Request, exc: ImportDuplicateRowError):
         # The same row twice in one chunk would claim against itself; nothing was written.
         return _error(status.HTTP_422_UNPROCESSABLE_ENTITY, "import_duplicate_row")
+
+    # --- demo sandbox --------------------------------------------------------------
+
+    @app.exception_handler(DemoRestrictedError)
+    async def demo_restricted(request: Request, exc: DemoRestrictedError):
+        return _error(status.HTTP_403_FORBIDDEN, "demo_restricted")
+
+    @app.exception_handler(DemoOnlyError)
+    async def demo_only(request: Request, exc: DemoOnlyError):
+        return _error(status.HTTP_403_FORBIDDEN, "demo_only")
+
+    @app.exception_handler(DemoRecordLimitError)
+    async def demo_record_limit_reached(request: Request, exc: DemoRecordLimitError):
+        return _error(
+            status.HTTP_403_FORBIDDEN,
+            "demo_record_limit_reached",
+            max_records=exc.max_records,
+        )
+
+    @app.exception_handler(DemoSampleNotFoundError)
+    async def demo_sample_not_found(request: Request, exc: DemoSampleNotFoundError):
+        return _error(status.HTTP_404_NOT_FOUND, "demo_sample_not_found")
 
 
 async def internal_error_middleware(request: Request, call_next):

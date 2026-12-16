@@ -9,7 +9,7 @@ from core.dependencies import (
     get_repairable_storage,
     get_storage_config_service,
 )
-from core.security import get_current_user
+from core.security import get_current_user, require_real_user
 from models.users import User
 from schemas.storage import (
     NotionConnectRequest,
@@ -55,7 +55,7 @@ async def list_storage_providers(
 
 @router.get("/storage", response_model=StorageStatusResponse, deprecated=True)
 async def get_storage_status(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     service: StorageConfigService = Depends(get_storage_config_service),
 ):
     return await service.get_status(current_user.id)
@@ -64,7 +64,7 @@ async def get_storage_status(
 @router.put("/storage/default", response_model=StorageSwitchResponse)
 async def switch_default_storage(
     body: StorageSwitchRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     service: StorageConfigService = Depends(get_storage_config_service),
 ):
     # Only to a provider whose storage is ready (else 409 storage_not_ready); nothing is copied.
@@ -74,7 +74,7 @@ async def switch_default_storage(
 @router.put("/storage/notion", response_model=StorageStatusResponse)
 async def connect_notion(
     body: NotionConnectRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     service: StorageConfigService = Depends(get_storage_config_service),
 ):
     # The token is checked, then the database is reused or created like the OAuth setup.
@@ -103,7 +103,7 @@ async def connect_notion(
 
 @router.get("/storage/notion/pages", response_model=list[NotionPage])
 async def list_notion_pages(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     service: NotionProvisioningService = Depends(get_notion_provisioning_service),
 ):
     # Where setup can create the database; empty means the user shared no page at login.
@@ -121,7 +121,7 @@ async def list_notion_pages(
 @router.post("/storage/notion/setup", response_model=StorageStatusResponse)
 async def setup_notion_storage(
     body: NotionSetupRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     service: NotionProvisioningService = Depends(get_notion_provisioning_service),
     config_service: StorageConfigService = Depends(get_storage_config_service),
 ):
@@ -135,7 +135,7 @@ async def setup_notion_storage(
 
 @router.delete("/storage/notion", status_code=status.HTTP_204_NO_CONTENT)
 async def disconnect_notion(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     service: StorageConfigService = Depends(get_storage_config_service),
 ):
     # 409 storage_is_default while Notion is the default (core/errors.py).
@@ -144,7 +144,7 @@ async def disconnect_notion(
 
 @router.get("/storage/status", response_model=StorageStatusResponse, deprecated=True)
 async def get_sheets_storage_status(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     service: SheetsProvisioningService = Depends(get_sheets_provisioning_service),
 ):
     return await service.get_status(current_user.id)
@@ -152,7 +152,7 @@ async def get_sheets_storage_status(
 
 @router.post("/storage/provision", response_model=StorageStatusResponse)
 async def provision_sheets_storage(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     service: SheetsProvisioningService = Depends(get_sheets_provisioning_service),
 ):
     # Also the "Re-create" action for failed or missing spreadsheets.
@@ -165,7 +165,7 @@ async def provision_sheets_storage(
 
 @router.post("/storage/repair", response_model=StorageStatusResponse)
 async def repair_storage(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     storage: GoogleSheetsStorage | NotionStorageService = Depends(get_repairable_storage),
     service: SheetsProvisioningService = Depends(get_sheets_provisioning_service),
     config_service: StorageConfigService = Depends(get_storage_config_service),

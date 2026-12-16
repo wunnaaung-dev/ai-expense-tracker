@@ -46,3 +46,7 @@ class User(Base):
         nullable=False,
     )
     last_login_at = Column(DateTime(timezone=True))
+
+    @property
+    def is_demo(self) -> bool:
+        return False

@@ -13,11 +13,12 @@ so revisit this then. The daily Gemini cap is in Postgres instead (see
 import math
 import time
 from collections import deque
-from typing import Callable, Deque, Dict, List, Tuple
+from typing import Callable, Deque, Dict, Hashable, List, Tuple
 
-from fastapi import Depends
+from fastapi import Depends, Request
 
 from core.security import get_current_user
+from services.auth.client_info import client_info
 
 # bucket -> [(max calls, window seconds), ...]
 LIMITS: Dict[str, List[Tuple[int, int]]] = {
@@ -25,6 +26,8 @@ LIMITS: Dict[str, List[Tuple[int, int]]] = {
     "import_preview": [(5, 60), (30, 3600)],
     # /export and /export/count share one bucket.
     "export": [(6, 60)],
+    # Per-IP limit on creating new in-memory demo sandboxes.
+    "demo_start": [(10, 3600)],
 }
 
 
@@ -40,14 +43,14 @@ class SlidingWindowLimiter:
     def __init__(self, limits: Dict[str, List[Tuple[int, int]]], clock: Callable[[], float] = time.monotonic):
         self.limits = limits
         self.clock = clock
-        # (bucket, user_id) -> call times, oldest first, kept for the longest window.
-        self._calls: Dict[Tuple[str, int], Deque[float]] = {}
+        # (bucket, subject_key) -> call times, oldest first, kept for the longest window.
+        self._calls: Dict[Tuple[str, Hashable], Deque[float]] = {}
 
-    def hit(self, bucket: str, user_id: int) -> None:
+    def hit(self, bucket: str, subject: Hashable) -> None:
         """Count one call, or raise TooManyRequestsError without counting it."""
         windows = self.limits[bucket]
         now = self.clock()
-        key = (bucket, user_id)
+        key = (bucket, subject)
         calls = self._calls.setdefault(key, deque())
         longest = max(seconds for _, seconds in windows)
         while calls and calls[0] <= now - longest:
@@ -77,5 +80,17 @@ def rate_limit(bucket: str):
 
     async def dependency(current_user=Depends(get_current_user)) -> None:
         limiter.hit(bucket, current_user.id)
+
+    return dependency
+
+
+def rate_limit_by_ip(bucket: str):
+    """A dependency that counts the caller IP's call to `bucket` (for unauthenticated routes)."""
+    if bucket not in LIMITS:
+        raise ValueError(f"Unknown rate-limit bucket {bucket!r}")
+
+    async def dependency(request: Request) -> None:
+        ip = (client_info(request).ip or "").strip() or "unknown"
+        limiter.hit(bucket, ("ip", ip))
 
     return dependency

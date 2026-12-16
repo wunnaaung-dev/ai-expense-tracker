@@ -74,6 +74,7 @@ def test_the_configured_limits():
         "extract": [(10, 60), (60, 3600)],
         "import_preview": [(5, 60), (30, 3600)],
         "export": [(6, 60)],
+        "demo_start": [(10, 3600)],
     }
 
 
