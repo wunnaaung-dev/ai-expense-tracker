@@ -20,6 +20,12 @@ class Settings(BaseSettings):
     # rotation). Blank = CREDENTIALS_ENCRYPTION_KEY.
     ai_key_encryption_keys: str = ""
 
+    # In-memory demo sandbox bounds and per-IP live Gemini cap.
+    demo_session_ttl_seconds: int = Field(default=7200, ge=60)
+    demo_max_sessions: int = Field(default=500, ge=1)
+    demo_max_records: int = Field(default=500, ge=1)
+    demo_ip_daily_ai_limit: int = Field(default=6, ge=0)
+
     google_client_id: str = Field(min_length=1)
     google_client_secret: str = Field(min_length=1)
     redirect_uri: str = ""

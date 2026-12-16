@@ -14,10 +14,10 @@ def _cookie_kwargs() -> dict:
         "samesite": COOKIE_SAMESITE,
     }
 
-def set_auth_cookie(response: Response, token: str) -> None:
+def set_auth_cookie(response: Response, token: str, max_age: int = ACCESS_TOKEN_MAX_AGE) -> None:
     response.set_cookie(
         key=ACCESS_TOKEN_COOKIE,
         value=token,
-        max_age=ACCESS_TOKEN_MAX_AGE,
+        max_age=max_age,
         **_cookie_kwargs(),
     )

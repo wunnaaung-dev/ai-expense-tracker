@@ -12,7 +12,15 @@ from core.cookies import _cookie_kwargs, set_auth_cookie
 from core.db import get_db
 from core.dependencies import get_auth_service
 from core.oauth import oauth
-from core.security import ACCESS_TOKEN_COOKIE, decode_access_token, get_current_user
+from core.rate_limit import rate_limit_by_ip
+from core.security import (
+    ACCESS_TOKEN_COOKIE,
+    create_demo_access_token,
+    decode_access_token,
+    get_current_user,
+    require_demo_session,
+    require_real_user,
+)
 from models.users import User
 from schemas.sessions import SessionOut
 from schemas.users import UserOut
@@ -30,6 +38,7 @@ from services.auth.session_service import (
     revoke_other_sessions,
     revoke_session,
 )
+from services.demo.store import DemoSession, demo_store
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -73,6 +82,13 @@ def _start_link(request: Request, provider: str, user: User) -> None:
     request.session[_LINK_INTENT] = {"provider": provider, "user_id": user.id}
 
 
+def _revoke_demo_cookie(request: Request) -> None:
+    """Best-effort: free an existing demo sandbox when starting a fresh demo or real login."""
+    claims = decode_access_token(request.cookies.get(ACCESS_TOKEN_COOKIE) or "")
+    if claims and claims.get("demo") is True and claims.get("sid"):
+        demo_store.revoke(claims["sid"])
+
+
 async def _linking_user(request: Request, db: AsyncSession, provider: str) -> tuple[bool, User | None]:
     """(is a connect flow, the signed-in user it was started by, or None if that no longer holds)."""
     intent = request.session.get(_LINK_INTENT)
@@ -82,6 +98,8 @@ async def _linking_user(request: Request, db: AsyncSession, provider: str) -> tu
     try:
         user = await get_current_user(request, db)
     except HTTPException:
+        return True, None
+    if getattr(user, "is_demo", False):
         return True, None
     return True, user if user.id == intent.get("user_id") else None
 
@@ -115,6 +133,33 @@ async def notion_start(request: Request, tz: str | None = TzQuery):
     return await _start_notion_login(request, tz)
 
 
+@v1_router.post(
+    "/demo",
+    response_model=UserOut,
+    dependencies=[Depends(rate_limit_by_ip("demo_start"))],
+)
+async def start_demo(request: Request, response: Response, tz: str | None = TzQuery):
+    """Create an isolated, seeded in-memory demo sandbox and set the auth cookie."""
+    _revoke_demo_cookie(request)
+    session = demo_store.create(
+        default_currency=currency_for_timezone(tz),
+        client=client_info(request),
+    )
+    token = create_demo_access_token(
+        session.user.id,
+        session.user.demo_id,
+        session.user.expires_at,
+    )
+    set_auth_cookie(response, token, max_age=settings.demo_session_ttl_seconds)
+    return UserOut.from_user(session.user)
+
+
+@v1_router.post("/demo/reset", status_code=status.HTTP_204_NO_CONTENT)
+async def reset_demo(demo_session: DemoSession = Depends(require_demo_session)):
+    """Reset the active demo sandbox back to fresh seeded data (AI quota is preserved)."""
+    await demo_store.reset(demo_session)
+
+
 # Older alias of /api/v1/auth/google/start; the consent re-prompt below still goes through it.
 @router.get("/google/login")
 async def login(request: Request, reconsent: bool = False, tz: str | None = TzQuery):
@@ -122,7 +167,7 @@ async def login(request: Request, reconsent: bool = False, tz: str | None = TzQu
 
 
 @router.get("/google/connect")
-async def google_connect(request: Request, current_user: User = Depends(get_current_user)):
+async def google_connect(request: Request, current_user: User = Depends(require_real_user)):
     """Link Google (and its spreadsheet) to the signed-in account. Browser navigation from Settings."""
     _start_link(request, GOOGLE_SHEETS_PROVIDER, current_user)
     return await oauth.google.authorize_redirect(request, settings.redirect_uri, prompt="consent")
@@ -158,6 +203,7 @@ async def callback(
             return RedirectResponse(f"{login_path}?reconsent=1", status_code=status.HTTP_302_FOUND)
         outcome = "needs_permission"
 
+    _revoke_demo_cookie(request)
     response = _frontend_redirect(status=outcome)
     set_auth_cookie(response, result.access_token)
     return response
@@ -193,7 +239,7 @@ async def notion_login(request: Request, tz: str | None = TzQuery):
 
 
 @router.get("/notion/connect")
-async def notion_connect(request: Request, current_user: User = Depends(get_current_user)):
+async def notion_connect(request: Request, current_user: User = Depends(require_real_user)):
     """Link Notion to the signed-in account; the database is created later via /storage/notion/setup."""
     _start_link(request, NOTION_PROVIDER, current_user)
     return await oauth.notion.authorize_redirect(request, settings.notion_redirect_uri)
@@ -229,6 +275,7 @@ async def notion_callback(
     except NotionLoginError:
         return _frontend_redirect(error="invalid_notion_owner")
 
+    _revoke_demo_cookie(request)
     response = _frontend_redirect(status="success")
     set_auth_cookie(response, jwt_token)
     return response
@@ -238,11 +285,14 @@ async def notion_callback(
 async def logout(request: Request, db: AsyncSession = Depends(get_db)):
     # Best effort: end this browser's session too, so a copied cookie stops working.
     claims = decode_access_token(request.cookies.get(ACCESS_TOKEN_COOKIE) or "")
-    if claims and claims.get("user_id") is not None and claims.get("sid"):
-        try:
-            await revoke_session(db, claims["user_id"], claims["sid"])
-        except SessionNotFoundError:
-            pass
+    if claims and claims.get("sid"):
+        if claims.get("demo") is True:
+            demo_store.revoke(claims["sid"])
+        elif claims.get("user_id") is not None:
+            try:
+                await revoke_session(db, claims["user_id"], claims["sid"])
+            except SessionNotFoundError:
+                pass
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
     response.delete_cookie(key=ACCESS_TOKEN_COOKIE, **_cookie_kwargs())
     return response
@@ -260,6 +310,19 @@ async def list_sessions(
     db: AsyncSession = Depends(get_db),
 ):
     """Signed-in browsers, this one first, then the most recently active."""
+    if getattr(current_user, "is_demo", False):
+        demo_session: DemoSession = request.state.demo_session
+        return [
+            SessionOut(
+                id=demo_session.user.demo_id,
+                device=demo_session.device,
+                device_kind=demo_session.device_kind,
+                ip_masked=demo_session.ip_masked,
+                created_at=demo_session.user.created_at,
+                last_seen_at=demo_session.last_seen_at,
+                current=True,
+            )
+        ]
     current_id = request.state.session_id
     sessions = await active_sessions(db, current_user.id)
     sessions.sort(key=lambda s: s.id != current_id)  # stable: keeps last_seen_at order
@@ -281,7 +344,7 @@ async def list_sessions(
 async def sign_out_session(
     session_id: str,
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     db: AsyncSession = Depends(get_db),
 ):
     if session_id == request.state.session_id:
@@ -295,7 +358,7 @@ async def sign_out_session(
 @router.post("/sessions/revoke-others")
 async def sign_out_other_sessions(
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     db: AsyncSession = Depends(get_db),
 ):
     return {"revoked": await revoke_other_sessions(db, current_user.id, request.state.session_id)}
@@ -303,7 +366,7 @@ async def sign_out_other_sessions(
 
 @router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_me(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_real_user),
     auth_service: AuthService = Depends(get_auth_service),
 ):
     """Delete the account, its storage config and slip fingerprints; signs this browser out."""

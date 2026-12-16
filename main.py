@@ -22,7 +22,7 @@ from core.config import settings
 from core.db import AsyncSessionLocal
 
 from core.errors import internal_error_middleware, register_exception_handlers
-from routers import ai, auth, dashboard, entries, export, expense, health, imports, insights, income, storage
+from routers import ai, auth, dashboard, demo, entries, export, expense, health, imports, insights, income, storage
 from routers import settings as settings_router
 from services.extraction.ai_reads import reset_reservations
 
@@ -78,6 +78,7 @@ app.include_router(dashboard.router)
 app.include_router(storage.router)
 app.include_router(settings_router.router)
 app.include_router(ai.router)
+app.include_router(demo.router)
 app.include_router(auth.router)
 app.include_router(auth.v1_router)
 

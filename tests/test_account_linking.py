@@ -302,6 +302,7 @@ async def test_me_exposes_linked_providers_but_not_their_identities(db, http):
     assert set(body) == {
         "id", "email", "name", "avatar_url", "default_storage_provider", "default_currency",
         "default_payment_channel", "week_start", "created_at", "google_connected", "notion_connected",
+        "is_demo", "demo_expires_at",
     }
     assert (body["google_connected"], body["notion_connected"]) == (False, True)
 

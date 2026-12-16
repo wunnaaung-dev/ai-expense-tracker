@@ -69,6 +69,19 @@ def reset_rate_limits():
     limiter.reset()
 
 
+@pytest.fixture(autouse=True)
+def reset_demo_state():
+    """Clear in-memory demo sessions and per-IP AI demo quotas between tests."""
+    from services.demo.ai_reads import demo_ip_quota
+    from services.demo.store import demo_store
+
+    demo_store.clear()
+    demo_ip_quota.reset()
+    yield
+    demo_store.clear()
+    demo_ip_quota.reset()
+
+
 @pytest.fixture
 def eager_refresh(monkeypatch):
     """For tests of the re-read itself: refresh=true right after a read still re-reads."""

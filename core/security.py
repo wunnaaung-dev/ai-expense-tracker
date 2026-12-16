@@ -9,6 +9,9 @@ from core.config import settings
 from core.db import get_db
 from models.sessions import UserSession
 from models.users import User
+from services.auth.client_info import client_info
+from services.demo.errors import DemoOnlyError, DemoRestrictedError
+from services.demo.store import DemoSession, demo_store
 
 ACCESS_TOKEN_COOKIE = "access_token"
 ACCESS_TOKEN_TTL = timedelta(days=7)
@@ -25,6 +28,19 @@ def create_access_token(user_id: int, session_id: str) -> str:
         "user_id": user_id,
         "sid": session_id,
         "exp": datetime.now(timezone.utc) + ACCESS_TOKEN_TTL,
+    }
+    token = _jwt.encode({"alg": "HS256"}, payload, settings.jwt_secret)
+    if isinstance(token, bytes):
+        return token.decode("utf-8")
+    return token
+
+
+def create_demo_access_token(user_id: int, demo_id: str, expires_at: datetime) -> str:
+    payload = {
+        "user_id": user_id,
+        "sid": demo_id,
+        "demo": True,
+        "exp": expires_at,
     }
     token = _jwt.encode({"alg": "HS256"}, payload, settings.jwt_secret)
     if isinstance(token, bytes):
@@ -70,6 +86,16 @@ async def get_current_user(
         raise _unauthorized("Invalid token payload")
 
     now = datetime.now(timezone.utc)
+    if user_claims.get("demo") is True:
+        demo_session = demo_store.get(session_id)
+        if demo_session is None or demo_session.user.id != user_id:
+            raise _unauthorized("Demo session ended")
+        demo_session.last_seen_at = now
+        demo_session.client_ip = client_info(request).ip
+        request.state.session_id = session_id
+        request.state.demo_session = demo_session
+        return demo_session.user
+
     session = (await db.execute(
         select(UserSession).where(
             UserSession.id == session_id,
@@ -91,3 +117,21 @@ async def get_current_user(
         await db.commit()
     request.state.session_id = session_id
     return user
+
+
+async def require_real_user(current_user: User = Depends(get_current_user)) -> User:
+    """Reject account-level operations for in-memory demo visitors (403 demo_restricted)."""
+    if getattr(current_user, "is_demo", False):
+        raise DemoRestrictedError()
+    return current_user
+
+
+async def require_demo_session(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+) -> DemoSession:
+    """Only active demo visitors may call demo-only endpoints (403 demo_only)."""
+    demo_session = getattr(request.state, "demo_session", None)
+    if not getattr(current_user, "is_demo", False) or demo_session is None:
+        raise DemoOnlyError()
+    return demo_session

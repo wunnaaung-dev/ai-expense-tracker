@@ -5,7 +5,7 @@ from notion_client import APIResponseError
 from notion_client.errors import HTTPResponseError, RequestTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from constants.storage_providers import GOOGLE_SHEETS_PROVIDER
+from constants.storage_providers import DEMO_PROVIDER, GOOGLE_SHEETS_PROVIDER
 from constants.storage_status import STATUS_NONE, STATUS_READY
 from core.crypto import encrypt_credentials
 from models.storage import UserStorageConfig
@@ -49,6 +49,21 @@ class StorageConfigService:
 
     async def list_providers(self, user: User) -> StorageProvidersResponse:
         """Every provider's state and the default, replacing the split /storage and /storage/status."""
+        if getattr(user, "is_demo", False):
+            return StorageProvidersResponse(
+                default_storage_provider=DEMO_PROVIDER,
+                providers=[
+                    StorageStatusResponse(
+                        connected=True,
+                        provider=DEMO_PROVIDER,
+                        target_id="demo-sandbox",
+                        connected_at=user.created_at,
+                        status=STATUS_READY,
+                    ),
+                    StorageStatusResponse(connected=False, provider=NOTION_PROVIDER, status=STATUS_NONE),
+                    StorageStatusResponse(connected=False, provider=GOOGLE_SHEETS_PROVIDER, status=STATUS_NONE),
+                ],
+            )
         providers = []
         for provider in (NOTION_PROVIDER, GOOGLE_SHEETS_PROVIDER):
             config = await get_storage_config(self.db, user.id, provider)

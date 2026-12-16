@@ -5,7 +5,7 @@ from fastapi import Depends
 from notion_client import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from constants.storage_providers import GOOGLE_SHEETS_PROVIDER, NOTION_PROVIDER
+from constants.storage_providers import DEMO_PROVIDER, GOOGLE_SHEETS_PROVIDER, NOTION_PROVIDER
 from constants.storage_status import STATUS_NEEDS_PERMISSION, STATUS_NONE, STATUS_READY
 from core.config import settings
 from core.crypto import decrypt_credentials
@@ -15,6 +15,12 @@ from models.storage import UserStorageConfig
 from models.users import User
 from services.auth.auth_service import AuthService
 from services.dedup.hash_checker import DuplicateChecker
+from services.demo.ai_key_service import DemoAiKeyService
+from services.demo.ai_reads import DemoAiReads
+from services.demo.dedup import DemoDuplicateChecker
+from services.demo.extractor import DemoExtractor
+from services.demo.mapping import NoOpColumnMappingStrategy
+from services.demo.storage import DemoStorage
 from services.entries.entry_defaults import EntryDefaults
 from services.entries.entry_service import EntryService
 from services.extraction.abstract_audio_extraction_strategy import AudioExtractionStrategy
@@ -116,6 +122,8 @@ async def get_default_storage_config(
     FastAPI caches a dependency per request, so the storage, its cache tag and
     repair all share this one query.
     """
+    if getattr(current_user, "is_demo", False):
+        return None
     return await get_storage_config(db, current_user.id, current_user.default_storage_provider)
 
 
@@ -174,6 +182,8 @@ async def get_storage_service(
     http_client: httpx.AsyncClient = Depends(get_google_http_client),
 ) -> StorageStrategy:
     """The backend for the user's default provider, only once it's ready."""
+    if getattr(current_user, "is_demo", False):
+        return DemoStorage(current_user._session)
     provider = current_user.default_storage_provider
     storage_status = config.storage_status if config else STATUS_NONE
     if config is None or storage_status != STATUS_READY or not config.target_id:
@@ -195,6 +205,8 @@ async def get_storage_tag(
     `get_storage_service` is resolved before this and raises StorageNotReadyError when
     the row isn't ready, so a request never reaches its handler with a stale tag.
     """
+    if getattr(current_user, "is_demo", False):
+        return (DEMO_PROVIDER, current_user.demo_id)
     return (current_user.default_storage_provider, config.target_id if config else "")
 
 
@@ -210,6 +222,8 @@ def get_duplicate_checker(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> DuplicateChecker:
+    if getattr(current_user, "is_demo", False):
+        return DemoDuplicateChecker(current_user._session)
     return DuplicateChecker(db, current_user.id)
 
 def get_entry_defaults(
@@ -221,6 +235,8 @@ def get_settings_service(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> SettingsService:
+    if getattr(current_user, "is_demo", False):
+        return SettingsService(None, current_user)
     return SettingsService(db, current_user)
 
 def get_gemini_extractor(
@@ -229,16 +245,24 @@ def get_gemini_extractor(
 ) -> GeminiExtractor:
     """One extractor per request (FastAPI caches it), counting calls against the daily cap
     and picking each read's key (own key or a free trial read)."""
+    if getattr(current_user, "is_demo", False):
+        session = current_user._session
+        demo_reads = DemoAiReads(db, session, session.client_ip)
+        return DemoExtractor(GeminiExtractor(budget=None, reads=demo_reads))
     reads = AiReads(db, current_user.id)
     # One lock for both: they run statements on the request's one session.
     budget = AiBudget(db, current_user.id, settings.ai_daily_call_limit, lock=reads.lock)
     return GeminiExtractor(budget=budget, reads=reads)
+
 
 def get_ai_key_service(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
     http_client: httpx.AsyncClient = Depends(get_google_http_client),
 ) -> AiKeyService:
+    if getattr(current_user, "is_demo", False):
+        session = current_user._session
+        return DemoAiKeyService(DemoAiReads(db, session, session.client_ip))
     return AiKeyService(db, current_user.id, AiReads(db, current_user.id), http_client)
 
 def get_image_extraction_service(
@@ -278,7 +302,10 @@ def get_entry_service(
 
 def get_column_mapping_service(
     extractor: GeminiExtractor = Depends(get_gemini_extractor),
+    current_user: User = Depends(get_current_user),
 ) -> ColumnMappingStrategy:
+    if getattr(current_user, "is_demo", False):
+        return NoOpColumnMappingStrategy()
     return extractor
 
 
